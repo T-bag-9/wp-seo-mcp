@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace WP_SEO_MCP\Security;
 
+use WP_Error;
 use WP_REST_Request;
 use WP_REST_Response;
 use WP_REST_Server;
@@ -25,12 +26,19 @@ class OAuth_Server {
 	public const CLIENTS_OPTION_KEY       = 'wp_seo_mcp_oauth_clients';
 	public const ACCESS_TOKENS_OPTION_KEY = 'wp_seo_mcp_oauth_tokens';
 	public const REFRESH_TOKENS_OPTION_KEY = 'wp_seo_mcp_oauth_refresh_tokens';
-	public const CODE_TRANSIENT_PREFIX    = 'wp_seo_mcp_oauth_code_';
-	public const ACCESS_TOKEN_TTL         = 3600;
-	public const REFRESH_TOKEN_TTL        = 2592000;
-	public const REFRESH_GRACE_SECONDS    = 60;
-	public const AUTH_CODE_TTL            = 300;
-	public const MAX_CLIENTS              = 100;
+	public const CODE_TRANSIENT_PREFIX     = 'wp_seo_mcp_oauth_code_';
+	public const AUTH_REQ_TRANSIENT_PREFIX = 'wp_seo_mcp_oauth_req_';
+	public const ACCESS_TOKEN_TTL          = 3600;
+	public const REFRESH_TOKEN_TTL         = 2592000;
+	public const REFRESH_GRACE_SECONDS     = 60;
+	public const AUTH_CODE_TTL             = 300;
+	public const AUTH_REQ_TTL              = 600;
+	public const MAX_CLIENTS               = 100;
+	public const DCR_RATE_LIMIT_MAX        = 10;
+	public const DCR_RATE_LIMIT_WINDOW     = 900;
+	public const DCR_RATE_OPTION_PREFIX    = '_wp_seo_mcp_dcr_rl_';
+	public const LOCK_OPTION_PREFIX        = '_wp_seo_mcp_oa_lock_';
+	public const LOCK_TTL_SECONDS          = 10;
 
 	public function register_well_known_hooks(): void {
 		add_action( 'init', [ $this, 'register_rewrite_rules' ] );
@@ -238,6 +246,11 @@ class OAuth_Server {
 			return $guard_err;
 		}
 
+		$rate_err = $this->check_dcr_rate_limit();
+		if ( null !== $rate_err ) {
+			return $rate_err;
+		}
+
 		$params = $this->parse_request_params( $request );
 
 		$redirect_uris = $params['redirect_uris'] ?? null;
@@ -300,15 +313,47 @@ class OAuth_Server {
 			'created_at'                 => $issued_at,
 		];
 
-		$clients = get_option( self::CLIENTS_OPTION_KEY, [] );
-		if ( ! is_array( $clients ) ) {
-			$clients = [];
+		$clients_lock = self::LOCK_OPTION_PREFIX . 'clients';
+		$lock_token   = self::acquire_atomic_lock( $clients_lock, self::LOCK_TTL_SECONDS );
+		if ( null === $lock_token ) {
+			return $this->oauth_error(
+				'temporarily_unavailable',
+				'Another OAuth client registration is currently in progress. Please retry shortly.',
+				503
+			);
 		}
-		if ( count( $clients ) >= self::MAX_CLIENTS ) {
-			$clients = array_slice( $clients, -( self::MAX_CLIENTS - 1 ), null, true );
+
+		try {
+			self::flush_option_cache( self::CLIENTS_OPTION_KEY );
+			$clients = get_option( self::CLIENTS_OPTION_KEY, [] );
+			if ( ! is_array( $clients ) ) {
+				$clients = [];
+			}
+			if ( count( $clients ) >= self::MAX_CLIENTS ) {
+				return $this->oauth_error(
+					'temporarily_unavailable',
+					'Maximum registered OAuth clients capacity reached. Revoke unused clients in WordPress Settings -> SEO MCP.',
+					503
+				);
+			}
+			$clients[ $client_id ] = $record;
+			$committed = self::commit_under_verified_lock(
+				$clients_lock,
+				$lock_token,
+				static function () use ( $clients ): void {
+					update_option( self::CLIENTS_OPTION_KEY, $clients, false );
+				}
+			);
+			if ( ! $committed ) {
+				return $this->oauth_error(
+					'temporarily_unavailable',
+					'OAuth client registration lock expired before commit. Please retry.',
+					503
+				);
+			}
+		} finally {
+			self::release_atomic_lock( $clients_lock, $lock_token );
 		}
-		$clients[ $client_id ] = $record;
-		update_option( self::CLIENTS_OPTION_KEY, $clients, false );
 
 		$response = [
 			'client_id'                  => $client_id,
@@ -342,7 +387,13 @@ class OAuth_Server {
 			return $guard_err;
 		}
 
-		$params = $this->parse_request_params( $request );
+		$params     = $this->parse_request_params( $request );
+		$req_method = method_exists( $request, 'get_method' ) ? strtoupper( (string) $request->get_method() ) : 'GET';
+		$is_post    = ( 'POST' === $req_method || isset( $params['decision'] ) );
+
+		if ( $is_post ) {
+			return $this->handle_authorize_post( $params );
+		}
 
 		$client_id     = isset( $params['client_id'] ) && is_string( $params['client_id'] ) ? trim( $params['client_id'] ) : '';
 		$redirect_uri  = isset( $params['redirect_uri'] ) && is_string( $params['redirect_uri'] ) ? trim( $params['redirect_uri'] ) : '';
@@ -369,14 +420,13 @@ class OAuth_Server {
 			return $this->redirect_with_error( $redirect_uri, 'invalid_request', 'PKCE code_challenge with code_challenge_method=S256 is required.', $state );
 		}
 
-		$user_id = function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
-		if ( $user_id <= 0 && function_exists( 'wp_validate_auth_cookie' ) ) {
-			$cookie_uid = (int) wp_validate_auth_cookie( '', 'logged_in' );
-			if ( $cookie_uid > 0 && function_exists( 'wp_set_current_user' ) ) {
-				wp_set_current_user( $cookie_uid );
-				$user_id = $cookie_uid;
-			}
+		$scope_was_omitted = ( '' === trim( $scope ) );
+		$resolved_scopes   = $this->resolve_requested_scopes( $scope );
+		if ( is_wp_error( $resolved_scopes ) ) {
+			return $this->redirect_with_error( $redirect_uri, 'invalid_scope', $resolved_scopes->get_error_message(), $state );
 		}
+
+		$user_id = $this->resolve_logged_in_user_id();
 		if ( $user_id <= 0 ) {
 			$authorize_url = rest_url( self::REST_NAMESPACE . '/oauth/authorize' );
 			$query         = http_build_query(
@@ -403,53 +453,12 @@ class OAuth_Server {
 			return $this->oauth_error( 'access_denied', 'Administrator privileges (manage_options) are required.', 403 );
 		}
 
-		$req_method = method_exists( $request, 'get_method' ) ? strtoupper( (string) $request->get_method() ) : 'GET';
-		if ( 'POST' === $req_method || isset( $params['decision'] ) ) {
-			$nonce = isset( $params['_seo_mcp_nonce'] ) && is_string( $params['_seo_mcp_nonce'] ) ? $params['_seo_mcp_nonce'] : '';
-			if ( function_exists( 'wp_verify_nonce' ) && ! wp_verify_nonce( $nonce, 'wp_seo_mcp_oauth_consent' ) ) {
-				return $this->oauth_error( 'invalid_request', 'Invalid security nonce.', 403 );
-			}
-
-			$decision = isset( $params['decision'] ) && is_string( $params['decision'] ) ? $params['decision'] : 'deny';
-			if ( 'approve' !== $decision ) {
-				return $this->redirect_with_error( $redirect_uri, 'access_denied', 'User denied authorization request.', $state );
-			}
-
-			$granted_scopes = $this->resolve_requested_scopes( $scope );
-			$code           = bin2hex( random_bytes( 24 ) );
-			$code_hash      = hash( 'sha256', $code );
-
-			set_transient(
-				self::CODE_TRANSIENT_PREFIX . $code_hash,
-				[
-					'client_id'             => $client_id,
-					'redirect_uri'          => $redirect_uri,
-					'code_challenge'        => $challenge,
-					'code_challenge_method' => 'S256',
-					'user_id'               => $user_id,
-					'scopes'                => $granted_scopes,
-					'created_at'            => time(),
-				],
-				self::AUTH_CODE_TTL
-			);
-
-			$sep = false === strpos( $redirect_uri, '?' ) ? '?' : '&';
-			$loc = $redirect_uri . $sep . http_build_query(
-				array_filter(
-					[
-						'code'  => $code,
-						'state' => $state,
-					],
-					static fn( $v ) => '' !== $v
-				)
-			);
-
-			return new WP_REST_Response( null, 302, [ 'Location' => $loc ] );
-		}
-
-		$html = $this->render_consent_html(
-			$client,
+		$auth_req_id = 'wsmcp_req_' . bin2hex( random_bytes( 16 ) );
+		$req_key     = self::AUTH_REQ_TRANSIENT_PREFIX . hash( 'sha256', $auth_req_id );
+		set_transient(
+			$req_key,
 			[
+				'user_id'               => $user_id,
 				'client_id'             => $client_id,
 				'redirect_uri'          => $redirect_uri,
 				'response_type'         => $response_type,
@@ -457,7 +466,19 @@ class OAuth_Server {
 				'code_challenge_method' => $method,
 				'state'                 => $state,
 				'scope'                 => $scope,
-			]
+				'resolved_scopes'       => $resolved_scopes,
+				'scope_was_omitted'     => $scope_was_omitted,
+				'created_at'            => time(),
+			],
+			self::AUTH_REQ_TTL
+		);
+
+		$html = $this->render_consent_html(
+			$client,
+			$auth_req_id,
+			$client_id,
+			$resolved_scopes,
+			$scope_was_omitted
 		);
 
 		return new WP_REST_Response(
@@ -468,6 +489,149 @@ class OAuth_Server {
 				'Cache-Control' => 'no-store',
 			]
 		);
+	}
+
+	/**
+	 * Handle consent form POST strictly against server-side bound authorization request.
+	 */
+	private function handle_authorize_post( array $params ): WP_REST_Response {
+		$user_id = $this->resolve_logged_in_user_id();
+		if ( $user_id <= 0 ) {
+			return $this->oauth_error( 'access_denied', 'Authentication is required to submit OAuth consent.', 401 );
+		}
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return $this->oauth_error( 'access_denied', 'Administrator privileges (manage_options) are required.', 403 );
+		}
+
+		$auth_req_id = isset( $params['auth_req_id'] ) && is_string( $params['auth_req_id'] ) ? trim( $params['auth_req_id'] ) : '';
+		if ( '' === $auth_req_id ) {
+			return $this->oauth_error( 'invalid_request', 'Missing authorization request binding (auth_req_id). Restart authorization from your AI client.', 400 );
+		}
+
+		$nonce = isset( $params['_seo_mcp_nonce'] ) && is_string( $params['_seo_mcp_nonce'] ) ? $params['_seo_mcp_nonce'] : '';
+		if ( function_exists( 'wp_verify_nonce' ) && ! wp_verify_nonce( $nonce, 'wp_seo_mcp_oauth_consent_' . $auth_req_id ) ) {
+			return $this->oauth_error( 'invalid_request', 'Invalid security nonce.', 403 );
+		}
+
+		$req_hash = hash( 'sha256', $auth_req_id );
+		$req_key  = self::AUTH_REQ_TRANSIENT_PREFIX . $req_hash;
+		$req_lock = self::LOCK_OPTION_PREFIX . 'req_' . substr( $req_hash, 0, 16 );
+		$lock_val = self::acquire_atomic_lock( $req_lock, self::LOCK_TTL_SECONDS );
+		if ( null === $lock_val ) {
+			return $this->oauth_error(
+				'temporarily_unavailable',
+				'Concurrent authorization request in progress. Please retry.',
+				503
+			);
+		}
+
+		try {
+			self::flush_transient_cache( $req_key );
+			$bound = get_transient( $req_key );
+			if ( ! is_array( $bound ) ) {
+				return $this->oauth_error( 'invalid_request', 'Authorization request has expired or was already used. Please restart authorization.', 400 );
+			}
+
+			if ( (int) ( $bound['user_id'] ?? 0 ) !== $user_id ) {
+				return $this->oauth_error( 'access_denied', 'Authorization request is bound to a different WordPress user.', 403 );
+			}
+
+			// Atomic single-use consumption under per-request lock: prevents concurrent POST replay.
+			if ( ! self::assert_atomic_lock_held( $req_lock, $lock_val ) ) {
+				return $this->oauth_error( 'temporarily_unavailable', 'Authorization request lock expired. Please retry.', 503 );
+			}
+			delete_transient( $req_key );
+		} finally {
+			self::release_atomic_lock( $req_lock, $lock_val );
+		}
+
+		$created_at = (int) ( $bound['created_at'] ?? 0 );
+		if ( $created_at <= 0 || ( time() - $created_at ) > self::AUTH_REQ_TTL ) {
+			return $this->oauth_error( 'invalid_request', 'Authorization request has expired. Please restart authorization.', 400 );
+		}
+
+		// Reject any tampered OAuth parameter if a manipulated POST attempts to override bound values.
+		$bound_keys = [ 'client_id', 'redirect_uri', 'response_type', 'code_challenge', 'code_challenge_method', 'state', 'scope' ];
+		foreach ( $bound_keys as $bk ) {
+			if ( array_key_exists( $bk, $params ) ) {
+				$submitted_val = is_string( $params[ $bk ] ) ? ( 'state' === $bk ? $params[ $bk ] : trim( $params[ $bk ] ) ) : null;
+				if ( null === $submitted_val || ! hash_equals( (string) ( $bound[ $bk ] ?? '' ), $submitted_val ) ) {
+					return $this->oauth_error(
+						'invalid_request',
+						sprintf( 'Authorization request parameter "%s" does not match the original request.', $bk ),
+						400
+					);
+				}
+			}
+		}
+
+		$client_id         = (string) ( $bound['client_id'] ?? '' );
+		$redirect_uri      = (string) ( $bound['redirect_uri'] ?? '' );
+		$challenge         = (string) ( $bound['code_challenge'] ?? '' );
+		$state             = (string) ( $bound['state'] ?? '' );
+		$resolved_scopes   = is_array( $bound['resolved_scopes'] ?? null ) ? $bound['resolved_scopes'] : [ 'read_only' ];
+		$scope_was_omitted = ! empty( $bound['scope_was_omitted'] );
+
+		$client = $this->get_client( $client_id );
+		if ( null === $client || ! in_array( $redirect_uri, $client['redirect_uris'], true ) ) {
+			return $this->oauth_error( 'invalid_client', 'Client registration is no longer valid.', 400 );
+		}
+
+		$decision = isset( $params['decision'] ) && is_string( $params['decision'] ) ? $params['decision'] : 'deny';
+		if ( 'approve' !== $decision ) {
+			return $this->redirect_with_error( $redirect_uri, 'access_denied', 'User denied authorization request.', $state );
+		}
+
+		$granted_scopes = $this->resolve_consented_scopes( $resolved_scopes, $scope_was_omitted, $params );
+		if ( is_wp_error( $granted_scopes ) ) {
+			$err_code = $granted_scopes->get_error_code();
+			if ( 'invalid_scope' === $err_code ) {
+				return $this->oauth_error( 'invalid_scope', $granted_scopes->get_error_message(), 400 );
+			}
+			return $this->redirect_with_error( $redirect_uri, 'access_denied', $granted_scopes->get_error_message(), $state );
+		}
+
+		$code      = bin2hex( random_bytes( 24 ) );
+		$code_hash = hash( 'sha256', $code );
+
+		set_transient(
+			self::CODE_TRANSIENT_PREFIX . $code_hash,
+			[
+				'client_id'             => $client_id,
+				'redirect_uri'          => $redirect_uri,
+				'code_challenge'        => $challenge,
+				'code_challenge_method' => 'S256',
+				'user_id'               => $user_id,
+				'scopes'                => $granted_scopes,
+				'created_at'            => time(),
+			],
+			self::AUTH_CODE_TTL
+		);
+
+		$sep = false === strpos( $redirect_uri, '?' ) ? '?' : '&';
+		$loc = $redirect_uri . $sep . http_build_query(
+			array_filter(
+				[
+					'code'  => $code,
+					'state' => $state,
+				],
+				static fn( $v ) => '' !== $v
+			)
+		);
+
+		return new WP_REST_Response( null, 302, [ 'Location' => $loc ] );
+	}
+
+	private function resolve_logged_in_user_id(): int {
+		$user_id = function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
+		if ( $user_id <= 0 && function_exists( 'wp_validate_auth_cookie' ) ) {
+			$cookie_uid = (int) wp_validate_auth_cookie( '', 'logged_in' );
+			if ( $cookie_uid > 0 && function_exists( 'wp_set_current_user' ) ) {
+				wp_set_current_user( $cookie_uid );
+				$user_id = $cookie_uid;
+			}
+		}
+		return $user_id;
 	}
 
 	public function handle_token( WP_REST_Request $request ): WP_REST_Response {
@@ -516,7 +680,7 @@ class OAuth_Server {
 		return [
 			'client_id' => (string) ( $entry['client_id'] ?? '' ),
 			'user_id'   => (int) ( $entry['user_id'] ?? 0 ),
-			'scopes'    => is_array( $entry['scopes'] ?? null ) ? $entry['scopes'] : Auth::ALLOWED_SCOPES,
+			'scopes'    => is_array( $entry['scopes'] ?? null ) ? $entry['scopes'] : [ 'read_only' ],
 		];
 	}
 
@@ -531,9 +695,27 @@ class OAuth_Server {
 			return $this->oauth_error( 'invalid_request', 'Missing required parameters (code, redirect_uri, client_id, code_verifier).', 400 );
 		}
 
-		$code_key = self::CODE_TRANSIENT_PREFIX . hash( 'sha256', $code );
-		$stored   = get_transient( $code_key );
-		delete_transient( $code_key );
+		$code_hash = hash( 'sha256', $code );
+		$code_key  = self::CODE_TRANSIENT_PREFIX . $code_hash;
+		$code_lock = self::LOCK_OPTION_PREFIX . 'code_' . substr( $code_hash, 0, 16 );
+		$lock_val  = self::acquire_atomic_lock( $code_lock, self::LOCK_TTL_SECONDS );
+		if ( null === $lock_val ) {
+			return $this->oauth_error( 'temporarily_unavailable', 'Concurrent authorization code exchange in progress. Please retry.', 503 );
+		}
+
+		try {
+			self::flush_transient_cache( $code_key );
+			$stored = get_transient( $code_key );
+			if ( is_array( $stored ) && self::assert_atomic_lock_held( $code_lock, $lock_val ) ) {
+				delete_transient( $code_key );
+			} elseif ( ! is_array( $stored ) ) {
+				$stored = false;
+			} else {
+				return $this->oauth_error( 'temporarily_unavailable', 'Authorization code lock expired. Please retry.', 503 );
+			}
+		} finally {
+			self::release_atomic_lock( $code_lock, $lock_val );
+		}
 
 		if ( ! is_array( $stored ) ) {
 			return $this->oauth_error( 'invalid_grant', 'Authorization code is invalid or expired.', 400 );
@@ -560,8 +742,11 @@ class OAuth_Server {
 			return $this->oauth_error( 'invalid_grant', 'PKCE code_verifier verification failed.', 400 );
 		}
 
-		$scopes  = is_array( $stored['scopes'] ?? null ) ? $stored['scopes'] : Auth::ALLOWED_SCOPES;
+		$scopes  = is_array( $stored['scopes'] ?? null ) ? $stored['scopes'] : [ 'read_only' ];
 		$user_id = (int) ( $stored['user_id'] ?? 0 );
+		if ( $user_id <= 0 || ! get_userdata( $user_id ) ) {
+			return $this->oauth_error( 'invalid_grant', 'Associated WordPress user no longer exists.', 400 );
+		}
 
 		return $this->issue_token_pair( $client_id, $user_id, $scopes );
 	}
@@ -579,89 +764,180 @@ class OAuth_Server {
 			return $this->oauth_error( 'invalid_client', 'Invalid client credentials.', 401 );
 		}
 
-		$refresh_tokens = get_option( self::REFRESH_TOKENS_OPTION_KEY, [] );
-		if ( ! is_array( $refresh_tokens ) ) {
-			$refresh_tokens = [];
+		$hash        = hash( 'sha256', $refresh_token );
+		$tokens_lock = self::LOCK_OPTION_PREFIX . 'tokens';
+		$lock_token  = self::acquire_atomic_lock( $tokens_lock, self::LOCK_TTL_SECONDS );
+		if ( null === $lock_token ) {
+			return $this->oauth_error(
+				'temporarily_unavailable',
+				'Concurrent token store operation in progress. Please retry shortly.',
+				503
+			);
 		}
 
-		$now   = time();
-		$hash  = hash( 'sha256', $refresh_token );
-		$entry = $refresh_tokens[ $hash ] ?? null;
+		try {
+			self::flush_option_cache( self::REFRESH_TOKENS_OPTION_KEY );
+			self::flush_option_cache( self::ACCESS_TOKENS_OPTION_KEY );
 
-		if ( ! is_array( $entry ) ) {
-			return $this->oauth_error( 'invalid_grant', 'Invalid refresh_token.', 400 );
-		}
-
-		if ( ! hash_equals( (string) ( $entry['client_id'] ?? '' ), $client_id ) ) {
-			return $this->oauth_error( 'invalid_grant', 'refresh_token does not belong to client_id.', 400 );
-		}
-
-		if ( (int) ( $entry['expires_at'] ?? 0 ) <= $now ) {
-			unset( $refresh_tokens[ $hash ] );
-			update_option( self::REFRESH_TOKENS_OPTION_KEY, $refresh_tokens, false );
-			return $this->oauth_error( 'invalid_grant', 'Refresh token has expired.', 400 );
-		}
-
-		// پشتیبانی از Grace Period برای درخواست‌های هم‌زمان یا قطعی شبکه حین چرخش رفرش‌توکن.
-		if ( isset( $entry['rotated_at'] ) ) {
-			$grace_until = (int) ( $entry['grace_until'] ?? 0 );
-			if ( $now <= $grace_until && ! empty( $entry['grace_envelope'] ) && is_array( $entry['grace_envelope'] ) && class_exists( Secret_Vault::class ) ) {
-				$decrypted = Secret_Vault::decrypt( $entry['grace_envelope'], 'oauth-grace-v1' );
-				if ( is_string( $decrypted ) ) {
-					$cached_payload = json_decode( $decrypted, true );
-					if ( is_array( $cached_payload ) && ! empty( $cached_payload['access_token'] ) && ! empty( $cached_payload['refresh_token'] ) ) {
-						return $this->token_json_response( $cached_payload );
-					}
-				}
+			$refresh_tokens = get_option( self::REFRESH_TOKENS_OPTION_KEY, [] );
+			if ( ! is_array( $refresh_tokens ) ) {
+				$refresh_tokens = [];
 			}
 
-			unset( $refresh_tokens[ $hash ] );
-			update_option( self::REFRESH_TOKENS_OPTION_KEY, $refresh_tokens, false );
-			return $this->oauth_error( 'invalid_grant', 'Refresh token has already been rotated or expired.', 400 );
+			$now   = time();
+			$entry = $refresh_tokens[ $hash ] ?? null;
+
+			if ( ! is_array( $entry ) ) {
+				return $this->oauth_error( 'invalid_grant', 'Invalid refresh_token.', 400 );
+			}
+
+			if ( ! hash_equals( (string) ( $entry['client_id'] ?? '' ), $client_id ) ) {
+				return $this->oauth_error( 'invalid_grant', 'refresh_token does not belong to client_id.', 400 );
+			}
+
+			if ( (int) ( $entry['expires_at'] ?? 0 ) <= $now ) {
+				unset( $refresh_tokens[ $hash ] );
+				self::commit_under_verified_lock(
+					$tokens_lock,
+					$lock_token,
+					static function () use ( $refresh_tokens ): void {
+						update_option( self::REFRESH_TOKENS_OPTION_KEY, $refresh_tokens, false );
+					}
+				);
+				return $this->oauth_error( 'invalid_grant', 'Refresh token has expired.', 400 );
+			}
+
+			$user_id = (int) ( $entry['user_id'] ?? 0 );
+			if ( $user_id <= 0 || ! get_userdata( $user_id ) ) {
+				unset( $refresh_tokens[ $hash ] );
+				self::commit_under_verified_lock(
+					$tokens_lock,
+					$lock_token,
+					static function () use ( $refresh_tokens, $user_id, $client_id ): void {
+						update_option( self::REFRESH_TOKENS_OPTION_KEY, $refresh_tokens, false );
+						self::revoke_tokens_for_user_locked( $user_id, $client_id );
+					}
+				);
+				return $this->oauth_error(
+					'invalid_grant',
+					'Associated WordPress user no longer exists; refresh token has been revoked.',
+					400
+				);
+			}
+
+			// Grace Period replay for concurrent requests or network drops during rotation.
+			if ( isset( $entry['rotated_at'] ) ) {
+				$grace_until = (int) ( $entry['grace_until'] ?? 0 );
+				if ( $now <= $grace_until && ! empty( $entry['grace_envelope'] ) && is_array( $entry['grace_envelope'] ) && class_exists( Secret_Vault::class ) ) {
+					$decrypted = Secret_Vault::decrypt( $entry['grace_envelope'], 'oauth-grace-v1' );
+					if ( is_string( $decrypted ) ) {
+						$cached_payload = json_decode( $decrypted, true );
+						if ( is_array( $cached_payload ) && ! empty( $cached_payload['access_token'] ) && ! empty( $cached_payload['refresh_token'] ) ) {
+							return $this->token_json_response( $cached_payload );
+						}
+					}
+				}
+
+				unset( $refresh_tokens[ $hash ] );
+				self::commit_under_verified_lock(
+					$tokens_lock,
+					$lock_token,
+					static function () use ( $refresh_tokens ): void {
+						update_option( self::REFRESH_TOKENS_OPTION_KEY, $refresh_tokens, false );
+					}
+				);
+				return $this->oauth_error( 'invalid_grant', 'Refresh token has already been rotated or expired.', 400 );
+			}
+
+			$scopes = is_array( $entry['scopes'] ?? null ) ? $entry['scopes'] : [ 'read_only' ];
+
+			// Commit new access token + new refresh token + rotated grace entry under verified store lock.
+			$issued    = null;
+			$committed = self::commit_under_verified_lock(
+				$tokens_lock,
+				$lock_token,
+				function () use ( &$issued, $client_id, $user_id, $scopes, $hash, $entry ): void {
+					$issued = $this->create_token_pair_locked( $client_id, $user_id, $scopes, $hash, $entry );
+				}
+			);
+			if ( ! $committed || ! is_array( $issued ) ) {
+				return $this->oauth_error(
+					'temporarily_unavailable',
+					'Token store lock expired before commit. Please retry.',
+					503
+				);
+			}
+
+			return $this->token_json_response( $issued );
+		} finally {
+			self::release_atomic_lock( $tokens_lock, $lock_token );
 		}
-
-		$scopes  = is_array( $entry['scopes'] ?? null ) ? $entry['scopes'] : Auth::ALLOWED_SCOPES;
-		$user_id = (int) ( $entry['user_id'] ?? 0 );
-
-		$issued = $this->create_token_pair( $client_id, $user_id, $scopes );
-
-		$refresh_tokens = get_option( self::REFRESH_TOKENS_OPTION_KEY, [] );
-		if ( ! is_array( $refresh_tokens ) ) {
-			$refresh_tokens = [];
-		}
-
-		$envelope = class_exists( Secret_Vault::class )
-			? Secret_Vault::encrypt( (string) wp_json_encode( $issued ), 'oauth-grace-v1' )
-			: null;
-
-		if ( is_array( $envelope ) ) {
-			$entry['rotated_at']     = $now;
-			$entry['grace_until']    = $now + self::REFRESH_GRACE_SECONDS;
-			$entry['grace_envelope'] = $envelope;
-			$refresh_tokens[ $hash ] = $entry;
-		} else {
-			unset( $refresh_tokens[ $hash ] );
-		}
-		update_option( self::REFRESH_TOKENS_OPTION_KEY, $refresh_tokens, false );
-
-		return $this->token_json_response( $issued );
 	}
 
 	/**
 	 * @param string[] $scopes
 	 */
 	private function issue_token_pair( string $client_id, int $user_id, array $scopes ): WP_REST_Response {
-		return $this->token_json_response( $this->create_token_pair( $client_id, $user_id, $scopes ) );
+		$tokens_lock = self::LOCK_OPTION_PREFIX . 'tokens';
+		$lock_token  = self::acquire_atomic_lock( $tokens_lock, self::LOCK_TTL_SECONDS );
+		if ( null === $lock_token ) {
+			return $this->oauth_error(
+				'temporarily_unavailable',
+				'Concurrent token store operation in progress. Please retry shortly.',
+				503
+			);
+		}
+
+		try {
+			self::flush_option_cache( self::ACCESS_TOKENS_OPTION_KEY );
+			self::flush_option_cache( self::REFRESH_TOKENS_OPTION_KEY );
+			$issued    = null;
+			$committed = self::commit_under_verified_lock(
+				$tokens_lock,
+				$lock_token,
+				function () use ( &$issued, $client_id, $user_id, $scopes ): void {
+					$issued = $this->create_token_pair_locked( $client_id, $user_id, $scopes );
+				}
+			);
+			if ( ! $committed || ! is_array( $issued ) ) {
+				return $this->oauth_error(
+					'temporarily_unavailable',
+					'Token store lock expired before commit. Please retry.',
+					503
+				);
+			}
+			return $this->token_json_response( $issued );
+		} finally {
+			self::release_atomic_lock( $tokens_lock, $lock_token );
+		}
 	}
 
 	/**
-	 * @param string[] $scopes
+	 * Caller MUST hold LOCK_OPTION_PREFIX . 'tokens'.
+	 * Optionally updates a rotated refresh token's grace envelope in the same REFRESH_TOKENS_OPTION_KEY write.
+	 *
+	 * @param string[]                  $scopes
+	 * @param array<string, mixed>|null $rotate_old_entry
 	 * @return array{access_token: string, token_type: string, expires_in: int, refresh_token: string, scope: string}
 	 */
-	private function create_token_pair( string $client_id, int $user_id, array $scopes ): array {
+	private function create_token_pair_locked(
+		string $client_id,
+		int $user_id,
+		array $scopes,
+		?string $rotate_old_hash = null,
+		?array $rotate_old_entry = null
+	): array {
 		$now           = time();
 		$access_token  = 'wsmcp_oa_' . bin2hex( random_bytes( 32 ) );
 		$refresh_token = 'wsmcp_oar_' . bin2hex( random_bytes( 32 ) );
+
+		$issued = [
+			'access_token'  => $access_token,
+			'token_type'    => 'Bearer',
+			'expires_in'    => self::ACCESS_TOKEN_TTL,
+			'refresh_token' => $refresh_token,
+			'scope'         => implode( ' ', $scopes ),
+		];
 
 		$access_tokens = get_option( self::ACCESS_TOKENS_OPTION_KEY, [] );
 		if ( ! is_array( $access_tokens ) ) {
@@ -701,15 +977,24 @@ class OAuth_Server {
 			'expires_at' => $now + self::REFRESH_TOKEN_TTL,
 			'created_at' => $now,
 		];
+
+		if ( null !== $rotate_old_hash && null !== $rotate_old_entry ) {
+			$envelope = class_exists( Secret_Vault::class )
+				? Secret_Vault::encrypt( (string) wp_json_encode( $issued ), 'oauth-grace-v1' )
+				: null;
+			if ( is_array( $envelope ) ) {
+				$rotate_old_entry['rotated_at']     = $now;
+				$rotate_old_entry['grace_until']    = $now + self::REFRESH_GRACE_SECONDS;
+				$rotate_old_entry['grace_envelope'] = $envelope;
+				$refresh_tokens[ $rotate_old_hash ] = $rotate_old_entry;
+			} else {
+				unset( $refresh_tokens[ $rotate_old_hash ] );
+			}
+		}
+
 		update_option( self::REFRESH_TOKENS_OPTION_KEY, $refresh_tokens, false );
 
-		return [
-			'access_token'  => $access_token,
-			'token_type'    => 'Bearer',
-			'expires_in'    => self::ACCESS_TOKEN_TTL,
-			'refresh_token' => $refresh_token,
-			'scope'         => implode( ' ', $scopes ),
-		];
+		return $issued;
 	}
 
 	private function token_json_response( array $payload ): WP_REST_Response {
@@ -788,20 +1073,90 @@ class OAuth_Server {
 	}
 
 	/**
-	 * @return string[]
+	 * Resolve requested OAuth scopes with strict separation between omitted scope (safe default: read_only)
+	 * and explicitly invalid/disallowed scopes (returns WP_Error: invalid_scope).
+	 *
+	 * @return string[]|WP_Error
 	 */
-	private function resolve_requested_scopes( string $scope_str ): array {
-		if ( '' === trim( $scope_str ) ) {
-			return Auth::ALLOWED_SCOPES;
+	private function resolve_requested_scopes( string $scope_str ): array|WP_Error {
+		$trimmed = trim( $scope_str );
+		if ( '' === $trimmed ) {
+			return [ 'read_only' ];
 		}
-		$requested = preg_split( '/\s+/', trim( $scope_str ) );
-		$matched   = array_values( array_intersect( $requested ?: [], Auth::ALLOWED_SCOPES ) );
-		return ! empty( $matched ) ? $matched : Auth::ALLOWED_SCOPES;
+
+		$requested = preg_split( '/\s+/', $trimmed ) ?: [];
+		$unknown   = array_values( array_diff( $requested, Auth::ALLOWED_SCOPES ) );
+		if ( ! empty( $unknown ) ) {
+			return new WP_Error(
+				'invalid_scope',
+				sprintf(
+					'Unknown or disallowed scope(s): %s. Supported scopes: %s.',
+					implode( ', ', $unknown ),
+					implode( ', ', Auth::ALLOWED_SCOPES )
+				)
+			);
+		}
+
+		return array_values( array_unique( $requested ) );
+	}
+
+	/**
+	 * Determine final granted scopes on consent approval with zero ambiguity:
+	 * - Missing or empty granted_scopes[] (even if _scope_form_submitted was removed) -> WP_Error(access_denied).
+	 * - Non-array, malformed, or out-of-bounds injected scopes -> WP_Error(invalid_scope).
+	 * - Omitted original scope allows only Auth::ALLOWED_SCOPES; explicit original scope allows only subsets of $resolved_scopes.
+	 *
+	 * @param string[]             $resolved_scopes
+	 * @param array<string, mixed> $params
+	 * @return string[]|WP_Error
+	 */
+	private function resolve_consented_scopes( array $resolved_scopes, bool $scope_was_omitted, array $params ): array|WP_Error {
+		if ( ! array_key_exists( 'granted_scopes', $params ) ) {
+			return new WP_Error( 'access_denied', 'No scopes were selected for authorization.' );
+		}
+
+		if ( ! is_array( $params['granted_scopes'] ) ) {
+			return new WP_Error( 'invalid_scope', 'Malformed granted_scopes parameter.' );
+		}
+
+		$raw_submitted = $params['granted_scopes'];
+		if ( empty( $raw_submitted ) ) {
+			return new WP_Error( 'access_denied', 'No scopes were selected for authorization.' );
+		}
+
+		$allowed_pool = $scope_was_omitted ? Auth::ALLOWED_SCOPES : $resolved_scopes;
+		$clean        = [];
+		foreach ( $raw_submitted as $item ) {
+			if ( ! is_string( $item ) ) {
+				return new WP_Error( 'invalid_scope', 'Malformed scope entry in granted_scopes.' );
+			}
+			$sc = trim( $item );
+			if ( '' === $sc || ! in_array( $sc, $allowed_pool, true ) ) {
+				return new WP_Error(
+					'invalid_scope',
+					sprintf( 'Scope "%s" is not permitted for this authorization request.', $sc )
+				);
+			}
+			$clean[] = $sc;
+		}
+
+		$clean = array_values( array_unique( $clean ) );
+		if ( empty( $clean ) ) {
+			return new WP_Error( 'access_denied', 'No scopes were selected for authorization.' );
+		}
+
+		return $clean;
 	}
 
 	private function is_valid_redirect_uri( string $uri ): bool {
+		if ( '' === $uri || strlen( $uri ) > 2048 || 1 === preg_match( '/[\x00-\x20\x7f]/', $uri ) ) {
+			return false;
+		}
 		$parts = wp_parse_url( $uri );
 		if ( ! is_array( $parts ) || empty( $parts['scheme'] ) || empty( $parts['host'] ) ) {
+			return false;
+		}
+		if ( isset( $parts['fragment'] ) || isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
 			return false;
 		}
 		$scheme = strtolower( (string) $parts['scheme'] );
@@ -810,6 +1165,418 @@ class OAuth_Server {
 			return true;
 		}
 		return 'http' === $scheme && in_array( $host, [ 'localhost', '127.0.0.1', '[::1]' ], true );
+	}
+
+	/**
+	 * Atomic DCR rate limiter (external object cache or single-query atomic SQL on wp_options).
+	 */
+	private function check_dcr_rate_limit(): ?WP_REST_Response {
+		$ip        = $this->resolve_client_ip();
+		$window_id = (int) floor( time() / self::DCR_RATE_LIMIT_WINDOW );
+		$ip_hash   = substr( hash( 'sha256', $ip ), 0, 16 );
+		$opt_name  = self::DCR_RATE_OPTION_PREFIX . $window_id . '_' . $ip_hash;
+
+		if (
+			function_exists( 'wp_using_ext_object_cache' )
+			&& wp_using_ext_object_cache()
+			&& function_exists( 'wp_cache_add' )
+			&& function_exists( 'wp_cache_incr' )
+		) {
+			$group = 'wp_seo_mcp_dcr';
+			wp_cache_add( $opt_name, 0, $group, self::DCR_RATE_LIMIT_WINDOW + 60 );
+			$new_count = wp_cache_incr( $opt_name, 1, $group );
+			if ( false !== $new_count ) {
+				if ( (int) $new_count > self::DCR_RATE_LIMIT_MAX ) {
+					return $this->oauth_error(
+						'too_many_requests',
+						'Too many OAuth client registration requests. Please try again later.',
+						429
+					);
+				}
+				return null;
+			}
+		}
+
+		global $wpdb;
+		if ( isset( $wpdb ) && is_object( $wpdb ) && ! empty( $wpdb->options ) ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$inserted = (int) $wpdb->query(
+				$wpdb->prepare(
+					"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '1', 'no')",
+					$opt_name
+				)
+			);
+			if ( 1 === $inserted ) {
+				$this->prune_stale_dcr_windows( $window_id );
+				return null;
+			}
+
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$updated = (int) $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$wpdb->options} SET option_value = CAST(option_value AS UNSIGNED) + 1 WHERE option_name = %s AND CAST(option_value AS UNSIGNED) < %d",
+					$opt_name,
+					self::DCR_RATE_LIMIT_MAX
+				)
+			);
+			if ( 1 === $updated ) {
+				return null;
+			}
+
+			return $this->oauth_error(
+				'too_many_requests',
+				'Too many OAuth client registration requests. Please try again later.',
+				429
+			);
+		}
+
+		return null;
+	}
+
+	private function prune_stale_dcr_windows( int $current_window_id ): void {
+		global $wpdb;
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) || empty( $wpdb->options ) ) {
+			return;
+		}
+		$all_like     = $wpdb->esc_like( self::DCR_RATE_OPTION_PREFIX ) . '%';
+		$current_like = $wpdb->esc_like( self::DCR_RATE_OPTION_PREFIX . $current_window_id . '_' ) . '%';
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name NOT LIKE %s LIMIT 50",
+				$all_like,
+				$current_like
+			)
+		);
+	}
+
+	/**
+	 * Resolve client IP without trusting X-Forwarded-For unless REMOTE_ADDR belongs to explicitly
+	 * configured trusted proxy infrastructure (WP_SEO_MCP_TRUSTED_PROXIES / wp_seo_mcp_trusted_proxies).
+	 */
+	public function resolve_client_ip(): string {
+		$remote_raw  = isset( $_SERVER['REMOTE_ADDR'] ) ? trim( (string) wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
+		$remote_addr = false !== filter_var( $remote_raw, FILTER_VALIDATE_IP ) ? $remote_raw : '';
+
+		if ( '' === $remote_addr ) {
+			return 'cli';
+		}
+
+		$trusted_proxies = $this->get_trusted_proxies();
+		if ( empty( $trusted_proxies ) || ! $this->ip_in_list( $remote_addr, $trusted_proxies ) ) {
+			return $remote_addr;
+		}
+
+		$xff_raw = isset( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ? trim( (string) wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) : '';
+		if ( '' === $xff_raw ) {
+			return $remote_addr;
+		}
+
+		$chain = array_reverse( array_map( 'trim', explode( ',', $xff_raw ) ) );
+		foreach ( $chain as $hop ) {
+			if ( false === filter_var( $hop, FILTER_VALIDATE_IP ) ) {
+				continue;
+			}
+			if ( ! $this->ip_in_list( $hop, $trusted_proxies ) ) {
+				return $hop;
+			}
+		}
+
+		return $remote_addr;
+	}
+
+	/**
+	 * @return string[]
+	 */
+	private function get_trusted_proxies(): array {
+		$raw = [];
+		if ( defined( 'WP_SEO_MCP_TRUSTED_PROXIES' ) ) {
+			$const = WP_SEO_MCP_TRUSTED_PROXIES;
+			if ( is_string( $const ) ) {
+				$raw = array_map( 'trim', explode( ',', $const ) );
+			} elseif ( is_array( $const ) ) {
+				$raw = array_map( 'strval', $const );
+			}
+		}
+		if ( function_exists( 'apply_filters' ) ) {
+			$filtered = apply_filters( 'wp_seo_mcp_trusted_proxies', $raw );
+			if ( is_array( $filtered ) ) {
+				$raw = array_map( 'strval', $filtered );
+			}
+		}
+		return array_values( array_filter( array_map( 'trim', $raw ), static fn( string $v ): bool => '' !== $v ) );
+	}
+
+	/**
+	 * @param string[] $entries Exact IPv4/IPv6 addresses or CIDR ranges.
+	 */
+	private function ip_in_list( string $ip, array $entries ): bool {
+		$ip_bin = @inet_pton( $ip );
+		if ( false === $ip_bin ) {
+			return false;
+		}
+
+		foreach ( $entries as $entry ) {
+			if ( ! str_contains( $entry, '/' ) ) {
+				$entry_bin = @inet_pton( $entry );
+				if ( false !== $entry_bin && $entry_bin === $ip_bin ) {
+					return true;
+				}
+				continue;
+			}
+
+			[ $subnet, $prefix_raw ] = explode( '/', $entry, 2 );
+			$sub_bin = @inet_pton( trim( $subnet ) );
+			if ( false === $sub_bin || strlen( $sub_bin ) !== strlen( $ip_bin ) || ! ctype_digit( trim( $prefix_raw ) ) ) {
+				continue;
+			}
+
+			$max_bits = strlen( $ip_bin ) * 8;
+			$prefix   = (int) trim( $prefix_raw );
+			if ( $prefix < 0 || $prefix > $max_bits ) {
+				continue;
+			}
+
+			$full_bytes = intdiv( $prefix, 8 );
+			$rem_bits   = $prefix % 8;
+			if ( $full_bytes > 0 && substr( $ip_bin, 0, $full_bytes ) !== substr( $sub_bin, 0, $full_bytes ) ) {
+				continue;
+			}
+			if ( $rem_bits > 0 ) {
+				$mask = ( 0xFF << ( 8 - $rem_bits ) ) & 0xFF;
+				if ( ( ord( $ip_bin[ $full_bytes ] ) & $mask ) !== ( ord( $sub_bin[ $full_bytes ] ) & $mask ) ) {
+					continue;
+				}
+			}
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Acquire an owner-identified atomic lock backed strictly by MySQL {$wpdb->options}.
+	 *
+	 * Why DB-backed even when Redis/Memcached is enabled:
+	 * WordPress wp_cache_* lacks an atomic compare-and-delete primitive, and object caches may evict
+	 * keys under memory pressure. MySQL INSERT IGNORE + conditional UPDATE + WHERE option_value = %s
+	 * DELETE guarantee single-query atomic takeover and owner-verified release across all hosts.
+	 *
+	 * @return string|null Exact lock value ("{expires_at}:{owner_token}") on success, or null on failure.
+	 */
+	public static function acquire_atomic_lock( string $lock_key, int $ttl_sec = self::LOCK_TTL_SECONDS, int $max_wait_ms = 1500 ): ?string {
+		global $wpdb;
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) || empty( $wpdb->options ) ) {
+			return null;
+		}
+
+		$owner_token = bin2hex( random_bytes( 8 ) );
+		$deadline    = microtime( true ) + ( max( 0, $max_wait_ms ) / 1000.0 );
+
+		do {
+			$now        = time();
+			$expires_at = $now + max( 1, $ttl_sec );
+			$lock_value = $expires_at . ':' . $owner_token;
+
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$inserted = (int) $wpdb->query(
+				$wpdb->prepare(
+					"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+					$lock_key,
+					$lock_value
+				)
+			);
+			if ( 1 === $inserted ) {
+				return $lock_value;
+			}
+
+			// Atomic stale-lock takeover: strictly compares parsed expiration timestamp before ':'.
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$taken = (int) $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d",
+					$lock_value,
+					$lock_key,
+					$now
+				)
+			);
+			if ( 1 === $taken ) {
+				return $lock_value;
+			}
+
+			if ( $max_wait_ms <= 0 || microtime( true ) >= $deadline ) {
+				break;
+			}
+			usleep( 50000 );
+		} while ( microtime( true ) < $deadline );
+
+		return null;
+	}
+
+	/**
+	 * Atomically release a lock ONLY if the stored option_value still matches the caller's exact lock_value.
+	 * Prevents a stalled worker whose lock expired from deleting another worker's active lock.
+	 */
+	public static function release_atomic_lock( string $lock_key, string $lock_value ): bool {
+		if ( '' === $lock_key || '' === $lock_value ) {
+			return false;
+		}
+
+		global $wpdb;
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) || empty( $wpdb->options ) ) {
+			return false;
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$deleted = (int) $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+				$lock_key,
+				$lock_value
+			)
+		);
+
+		return 1 === $deleted;
+	}
+
+	/**
+	 * Verify that the caller still owns an unexpired lock in {$wpdb->options}.
+	 * When called inside a MySQL InnoDB transaction, SELECT ... FOR UPDATE fences out
+	 * concurrent stale-lock takeovers until COMMIT/ROLLBACK completes.
+	 */
+	public static function assert_atomic_lock_held( string $lock_key, string $lock_value ): bool {
+		if ( '' === $lock_key || '' === $lock_value || ! str_contains( $lock_value, ':' ) ) {
+			return false;
+		}
+
+		$expires_at = (int) explode( ':', $lock_value, 2 )[0];
+		if ( $expires_at <= time() ) {
+			return false;
+		}
+
+		global $wpdb;
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) || empty( $wpdb->options ) ) {
+			return false;
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$stored = $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s FOR UPDATE",
+				$lock_key
+			)
+		);
+
+		return is_string( $stored ) && hash_equals( $lock_value, $stored );
+	}
+
+	/**
+	 * Execute a write callback inside a database transaction fenced by owner-verified lock check.
+	 * Prevents a stalled worker whose lease expired from overwriting newer state committed by another worker.
+	 */
+	public static function commit_under_verified_lock( string $lock_key, string $lock_value, callable $writer ): bool {
+		global $wpdb;
+		$has_db = isset( $wpdb ) && is_object( $wpdb ) && ! empty( $wpdb->options );
+
+		if ( $has_db ) {
+			$wpdb->query( 'START TRANSACTION' );
+		}
+
+		try {
+			if ( ! self::assert_atomic_lock_held( $lock_key, $lock_value ) ) {
+				if ( $has_db ) {
+					$wpdb->query( 'ROLLBACK' );
+				}
+				return false;
+			}
+
+			$writer();
+
+			if ( $has_db ) {
+				$wpdb->query( 'COMMIT' );
+			}
+			return true;
+		} catch ( \Throwable $e ) {
+			if ( $has_db ) {
+				$wpdb->query( 'ROLLBACK' );
+			}
+			throw $e;
+		}
+	}
+
+	private static function flush_option_cache( string $option_key ): void {
+		if ( function_exists( 'wp_cache_delete' ) ) {
+			wp_cache_delete( $option_key, 'options' );
+			wp_cache_delete( 'notoptions', 'options' );
+		}
+	}
+
+	private static function flush_transient_cache( string $transient_key ): void {
+		if ( function_exists( 'wp_cache_delete' ) ) {
+			wp_cache_delete( '_transient_' . $transient_key, 'options' );
+			wp_cache_delete( '_transient_timeout_' . $transient_key, 'options' );
+			wp_cache_delete( 'notoptions', 'options' );
+		}
+	}
+
+	/**
+	 * Revoke all stored OAuth access and refresh tokens bound to a specific WordPress user
+	 * (optionally scoped to a single client_id). Acquires and verifies the shared token store lock.
+	 */
+	public static function revoke_tokens_for_user( int $user_id, string $client_id = '' ): int {
+		$tokens_lock = self::LOCK_OPTION_PREFIX . 'tokens';
+		$lock_token  = self::acquire_atomic_lock( $tokens_lock, self::LOCK_TTL_SECONDS );
+		if ( null === $lock_token ) {
+			return 0;
+		}
+
+		try {
+			self::flush_option_cache( self::ACCESS_TOKENS_OPTION_KEY );
+			self::flush_option_cache( self::REFRESH_TOKENS_OPTION_KEY );
+			$revoked   = 0;
+			$committed = self::commit_under_verified_lock(
+				$tokens_lock,
+				$lock_token,
+				static function () use ( &$revoked, $user_id, $client_id ): void {
+					$revoked = self::revoke_tokens_for_user_locked( $user_id, $client_id );
+				}
+			);
+			return $committed ? $revoked : 0;
+		} finally {
+			self::release_atomic_lock( $tokens_lock, $lock_token );
+		}
+	}
+
+	/**
+	 * Caller MUST hold LOCK_OPTION_PREFIX . 'tokens'.
+	 */
+	private static function revoke_tokens_for_user_locked( int $user_id, string $client_id = '' ): int {
+		$revoked = 0;
+		foreach ( [ self::ACCESS_TOKENS_OPTION_KEY, self::REFRESH_TOKENS_OPTION_KEY ] as $opt_key ) {
+			$tokens = get_option( $opt_key, [] );
+			if ( ! is_array( $tokens ) ) {
+				continue;
+			}
+			$changed = false;
+			foreach ( $tokens as $hash => $entry ) {
+				if ( ! is_array( $entry ) ) {
+					continue;
+				}
+				if ( (int) ( $entry['user_id'] ?? -1 ) !== $user_id ) {
+					continue;
+				}
+				if ( '' !== $client_id && ! hash_equals( $client_id, (string) ( $entry['client_id'] ?? '' ) ) ) {
+					continue;
+				}
+				unset( $tokens[ $hash ] );
+				$changed = true;
+				$revoked++;
+			}
+			if ( $changed ) {
+				update_option( $opt_key, $tokens, false );
+			}
+		}
+		return $revoked;
 	}
 
 	private function check_server_ready(): ?WP_REST_Response {
@@ -886,23 +1653,46 @@ class OAuth_Server {
 		);
 	}
 
-	private function render_consent_html( array $client, array $oauth_params ): string {
+	/**
+	 * @param string[] $resolved_scopes
+	 */
+	private function render_consent_html(
+		array $client,
+		string $auth_req_id,
+		string $client_id,
+		array $resolved_scopes = [ 'read_only' ],
+		bool $scope_was_omitted = false
+	): string {
 		$site_name   = function_exists( 'get_bloginfo' ) ? (string) get_bloginfo( 'name' ) : 'WordPress';
 		$client_name = (string) ( $client['client_name'] ?? 'MCP Client' );
-		$nonce       = function_exists( 'wp_create_nonce' ) ? wp_create_nonce( 'wp_seo_mcp_oauth_consent' ) : 'test-nonce';
+		$nonce       = function_exists( 'wp_create_nonce' ) ? wp_create_nonce( 'wp_seo_mcp_oauth_consent_' . $auth_req_id ) : 'test-nonce';
 		$action_url  = rest_url( self::REST_NAMESPACE . '/oauth/authorize' );
 
-		$hidden_fields = '';
-		foreach ( $oauth_params as $k => $v ) {
-			if ( '' !== (string) $v ) {
-				$hidden_fields .= sprintf(
-					'<input type="hidden" name="%s" value="%s" />' . "\n",
-					esc_attr( (string) $k ),
-					esc_attr( (string) $v )
-				);
+		$scope_descriptions = [
+			'read_only'       => 'Read-only SEO audits, site health reports, and Search Console metrics',
+			'meta_write'      => 'Update SEO metadata, media alt texts, social tags, and schema overrides',
+			'content_write'   => 'Edit Elementor/Gutenberg text, internal links, and WooCommerce product copy',
+			'technical_admin' => 'Manage redirects, robots directives, AI crawler rules, and webhooks (high privilege)',
+		];
+
+		$hidden_fields  = sprintf( '<input type="hidden" name="auth_req_id" value="%s" />' . "\n", esc_attr( $auth_req_id ) );
+		$hidden_fields .= sprintf( '<input type="hidden" name="_seo_mcp_nonce" value="%s" />' . "\n", esc_attr( $nonce ) );
+		$hidden_fields .= '<input type="hidden" name="_scope_form_submitted" value="1" />';
+
+		$scope_items_html = '';
+		if ( $scope_was_omitted ) {
+			$scope_items_html .= '<p class="scope-note">This client did not request specific scopes. For safety, only <code>read_only</code> is selected by default. Check additional permissions only if needed:</p>';
+			foreach ( Auth::ALLOWED_SCOPES as $sc ) {
+				$checked           = ( 'read_only' === $sc ) ? ' checked' : '';
+				$desc              = $scope_descriptions[ $sc ] ?? $sc;
+				$scope_items_html .= '<label class="scope-row"><input type="checkbox" name="granted_scopes[]" value="' . esc_attr( $sc ) . '"' . $checked . ' /> <span><code>' . esc_html( $sc ) . '</code> — ' . esc_html( $desc ) . '</span></label>';
+			}
+		} else {
+			foreach ( $resolved_scopes as $sc ) {
+				$desc              = $scope_descriptions[ $sc ] ?? $sc;
+				$scope_items_html .= '<label class="scope-row"><input type="checkbox" name="granted_scopes[]" value="' . esc_attr( $sc ) . '" checked /> <span><code>' . esc_html( $sc ) . '</code> — ' . esc_html( $desc ) . '</span></label>';
 			}
 		}
-		$hidden_fields .= sprintf( '<input type="hidden" name="_seo_mcp_nonce" value="%s" />', esc_attr( $nonce ) );
 
 		return '<!DOCTYPE html>
 <html lang="en">
@@ -912,10 +1702,12 @@ class OAuth_Server {
 <title>Authorize ' . esc_html( $client_name ) . ' — WP SEO MCP</title>
 <style>
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f0f0f1;color:#1d2327;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;}
-.card{background:#fff;border:1px solid #dcdcde;border-radius:8px;max-width:460px;width:100%;padding:28px;box-shadow:0 2px 8px rgba(0,0,0,.06);}
+.card{background:#fff;border:1px solid #dcdcde;border-radius:8px;max-width:500px;width:100%;padding:28px;box-shadow:0 2px 8px rgba(0,0,0,.06);}
 h1{font-size:20px;margin:0 0 12px;}
 p{font-size:14px;line-height:1.5;color:#50575e;}
 .meta{background:#f6f7f7;border-radius:6px;padding:12px 14px;margin:16px 0;font-size:13px;}
+.scope-note{font-size:12px;margin:8px 0;color:#50575e;}
+.scope-row{display:flex;gap:8px;align-items:flex-start;margin:8px 0;font-size:13px;line-height:1.4;cursor:pointer;}
 .actions{display:flex;gap:12px;margin-top:20px;}
 button{flex:1;padding:10px 16px;border-radius:6px;font-size:14px;font-weight:600;cursor:pointer;border:1px solid transparent;}
 .approve{background:#2271b1;color:#fff;}
@@ -926,11 +1718,12 @@ button{flex:1;padding:10px 16px;border-radius:6px;font-size:14px;font-weight:600
 <div class="card">
 <h1>Authorize MCP Client</h1>
 <p><strong>' . esc_html( $client_name ) . '</strong> is requesting access to <strong>' . esc_html( $site_name ) . '</strong> via WP SEO MCP.</p>
-<div class="meta">
-<div><strong>Client ID:</strong> <code>' . esc_html( (string) $oauth_params['client_id'] ) . '</code></div>
-<div><strong>Permissions:</strong> Audit SEO, manage metadata, schema, and redirects</div>
-</div>
 <form method="post" action="' . esc_url( $action_url ) . '">
+<div class="meta">
+<div><strong>Client ID:</strong> <code>' . esc_html( $client_id ) . '</code></div>
+<div style="margin-top:8px;"><strong>Resolved Scopes:</strong></div>
+' . $scope_items_html . '
+</div>
 ' . $hidden_fields . '
 <div class="actions">
 <button type="submit" name="decision" value="approve" class="approve">Approve</button>
@@ -1002,6 +1795,7 @@ button{flex:1;padding:10px 16px;border-radius:6px;font-size:14px;font-weight:600
 
 	/**
 	 * لغو دسترسی کامل یک کلاینت OAuth و حذف تمام Access/Refresh Tokenهای مرتبط با آن.
+	 * Strict global lock ordering: LOCK_CLIENTS -> LOCK_TOKENS (acquired BEFORE any write to prevent partial revocation).
 	 */
 	public static function revoke_client( string $client_id ): bool {
 		$client_id = trim( $client_id );
@@ -1009,32 +1803,66 @@ button{flex:1;padding:10px 16px;border-radius:6px;font-size:14px;font-weight:600
 			return false;
 		}
 
-		$clients = get_option( self::CLIENTS_OPTION_KEY, [] );
-		if ( ! is_array( $clients ) || ! isset( $clients[ $client_id ] ) ) {
+		$clients_lock  = self::LOCK_OPTION_PREFIX . 'clients';
+		$clients_token = self::acquire_atomic_lock( $clients_lock, self::LOCK_TTL_SECONDS );
+		if ( null === $clients_token ) {
 			return false;
 		}
 
-		unset( $clients[ $client_id ] );
-		update_option( self::CLIENTS_OPTION_KEY, $clients, false );
+		$tokens_lock  = self::LOCK_OPTION_PREFIX . 'tokens';
+		$tokens_token = null;
 
-		foreach ( [ self::ACCESS_TOKENS_OPTION_KEY, self::REFRESH_TOKENS_OPTION_KEY ] as $opt_key ) {
-			$tokens = get_option( $opt_key, [] );
-			if ( ! is_array( $tokens ) ) {
-				continue;
+		try {
+			$tokens_token = self::acquire_atomic_lock( $tokens_lock, self::LOCK_TTL_SECONDS );
+			if ( null === $tokens_token ) {
+				return false;
 			}
-			$changed = false;
-			foreach ( $tokens as $hash => $entry ) {
-				if ( is_array( $entry ) && hash_equals( $client_id, (string) ( $entry['client_id'] ?? '' ) ) ) {
-					unset( $tokens[ $hash ] );
-					$changed = true;
+
+			self::flush_option_cache( self::CLIENTS_OPTION_KEY );
+			self::flush_option_cache( self::ACCESS_TOKENS_OPTION_KEY );
+			self::flush_option_cache( self::REFRESH_TOKENS_OPTION_KEY );
+
+			$clients = get_option( self::CLIENTS_OPTION_KEY, [] );
+			if ( ! is_array( $clients ) || ! isset( $clients[ $client_id ] ) ) {
+				return false;
+			}
+
+			unset( $clients[ $client_id ] );
+
+			return self::commit_under_verified_lock(
+				$clients_lock,
+				$clients_token,
+				static function () use ( $clients, $client_id, $tokens_lock, $tokens_token ): void {
+					if ( ! self::assert_atomic_lock_held( $tokens_lock, (string) $tokens_token ) ) {
+						throw new \RuntimeException( 'Token store lock expired during client revocation.' );
+					}
+					update_option( self::CLIENTS_OPTION_KEY, $clients, false );
+					foreach ( [ self::ACCESS_TOKENS_OPTION_KEY, self::REFRESH_TOKENS_OPTION_KEY ] as $opt_key ) {
+						$tokens = get_option( $opt_key, [] );
+						if ( ! is_array( $tokens ) ) {
+							continue;
+						}
+						$changed = false;
+						foreach ( $tokens as $hash => $entry ) {
+							if ( is_array( $entry ) && hash_equals( $client_id, (string) ( $entry['client_id'] ?? '' ) ) ) {
+								unset( $tokens[ $hash ] );
+								$changed = true;
+							}
+						}
+						if ( $changed ) {
+							update_option( $opt_key, $tokens, false );
+						}
+					}
 				}
+			);
+		} catch ( \RuntimeException $e ) {
+			return false;
+		} finally {
+			if ( null !== $tokens_token ) {
+				self::release_atomic_lock( $tokens_lock, $tokens_token );
 			}
-			if ( $changed ) {
-				update_option( $opt_key, $tokens, false );
-			}
+			self::release_atomic_lock( $clients_lock, $clients_token );
 		}
-
-		return true;
 	}
 
 	/**
@@ -1085,44 +1913,66 @@ button{flex:1;padding:10px 16px;border-radius:6px;font-size:14px;font-weight:600
 	 * @return array{pruned_access: int, pruned_refresh: int}
 	 */
 	public static function prune_expired_tokens(): array {
-		$now            = time();
-		$pruned_access  = 0;
-		$pruned_refresh = 0;
-
-		$access = get_option( self::ACCESS_TOKENS_OPTION_KEY, [] );
-		if ( is_array( $access ) ) {
-			foreach ( $access as $k => $v ) {
-				if ( ! is_array( $v ) || (int) ( $v['expires_at'] ?? 0 ) <= $now ) {
-					unset( $access[ $k ] );
-					$pruned_access++;
-				}
-			}
-			if ( $pruned_access > 0 ) {
-				update_option( self::ACCESS_TOKENS_OPTION_KEY, $access, false );
-			}
+		$tokens_lock  = self::LOCK_OPTION_PREFIX . 'tokens';
+		$tokens_token = self::acquire_atomic_lock( $tokens_lock, self::LOCK_TTL_SECONDS );
+		if ( null === $tokens_token ) {
+			return [
+				'pruned_access'  => 0,
+				'pruned_refresh' => 0,
+			];
 		}
 
-		$refresh = get_option( self::REFRESH_TOKENS_OPTION_KEY, [] );
-		if ( is_array( $refresh ) ) {
-			foreach ( $refresh as $k => $v ) {
-				if (
-					! is_array( $v )
-					|| (int) ( $v['expires_at'] ?? 0 ) <= $now
-					|| ( isset( $v['grace_until'] ) && (int) $v['grace_until'] <= $now )
-				) {
-					unset( $refresh[ $k ] );
-					$pruned_refresh++;
-				}
-			}
-			if ( $pruned_refresh > 0 ) {
-				update_option( self::REFRESH_TOKENS_OPTION_KEY, $refresh, false );
-			}
-		}
+		try {
+			self::flush_option_cache( self::ACCESS_TOKENS_OPTION_KEY );
+			self::flush_option_cache( self::REFRESH_TOKENS_OPTION_KEY );
 
-		return [
-			'pruned_access'  => $pruned_access,
-			'pruned_refresh' => $pruned_refresh,
-		];
+			$now            = time();
+			$pruned_access  = 0;
+			$pruned_refresh = 0;
+
+			$committed = self::commit_under_verified_lock(
+				$tokens_lock,
+				$tokens_token,
+				static function () use ( &$pruned_access, &$pruned_refresh, $now ): void {
+					$access = get_option( self::ACCESS_TOKENS_OPTION_KEY, [] );
+					if ( is_array( $access ) ) {
+						foreach ( $access as $k => $v ) {
+							if ( ! is_array( $v ) || (int) ( $v['expires_at'] ?? 0 ) <= $now ) {
+								unset( $access[ $k ] );
+								$pruned_access++;
+							}
+						}
+						if ( $pruned_access > 0 ) {
+							update_option( self::ACCESS_TOKENS_OPTION_KEY, $access, false );
+						}
+					}
+
+					$refresh = get_option( self::REFRESH_TOKENS_OPTION_KEY, [] );
+					if ( is_array( $refresh ) ) {
+						foreach ( $refresh as $k => $v ) {
+							if (
+								! is_array( $v )
+								|| (int) ( $v['expires_at'] ?? 0 ) <= $now
+								|| ( isset( $v['grace_until'] ) && (int) $v['grace_until'] <= $now )
+							) {
+								unset( $refresh[ $k ] );
+								$pruned_refresh++;
+							}
+						}
+						if ( $pruned_refresh > 0 ) {
+							update_option( self::REFRESH_TOKENS_OPTION_KEY, $refresh, false );
+						}
+					}
+				}
+			);
+
+			return [
+				'pruned_access'  => $committed ? $pruned_access : 0,
+				'pruned_refresh' => $committed ? $pruned_refresh : 0,
+			];
+		} finally {
+			self::release_atomic_lock( $tokens_lock, $tokens_token );
+		}
 	}
 
 	/**

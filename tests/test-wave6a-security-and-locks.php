@@ -58,6 +58,21 @@ function run_wave6a_security_and_locks_tests(): void {
 	$verifier  = 'wsmcp_pkce_verifier_1234567890_abcdefghijklmnopqrstuvwxyz';
 	$challenge = rtrim( strtr( base64_encode( hash( 'sha256', $verifier, true ) ), '+/', '-_' ), '=' );
 
+	$authz_get = $oauth->handle_authorize(
+		new WP_REST_Request(
+			[],
+			'',
+			'GET',
+			'/seo-mcp/v1/oauth/authorize',
+			[
+				'client_id'             => $client_id,
+				'redirect_uri'          => $cb,
+				'response_type'         => 'code',
+				'code_challenge'        => $challenge,
+				'code_challenge_method' => 'S256',
+			]
+		)
+	);
 	$authz = $oauth->handle_authorize(
 		new WP_REST_Request(
 			[],
@@ -66,11 +81,9 @@ function run_wave6a_security_and_locks_tests(): void {
 			'/seo-mcp/v1/oauth/authorize',
 			[],
 			[
-				'client_id'             => $client_id,
-				'redirect_uri'          => $cb,
-				'response_type'         => 'code',
-				'code_challenge'        => $challenge,
-				'code_challenge_method' => 'S256',
+				'auth_req_id'           => wp_seo_mcp_test_oauth_get_auth_req_id( (string) $authz_get->data ),
+				'_scope_form_submitted' => '1',
+				'granted_scopes'        => [ 'read_only' ],
 				'decision'              => 'approve',
 			]
 		)

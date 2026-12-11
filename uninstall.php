@@ -44,11 +44,13 @@ $wpdb->query( "DROP TABLE IF EXISTS {$gsc_table}" );
 // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 $wpdb->query( "DROP TABLE IF EXISTS {$bot_hits_table}" );
 
-// ۳. پاکسازی Transientهای Rate Limit، کش GSC و نمایش یک‌باره توکن.
+// ۳. پاکسازی Transientهای Rate Limit، کش GSC، قفل‌ها و نمایش یک‌باره توکن.
 $wpdb->query(
 	$wpdb->prepare(
-		"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s",
+		"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s",
 		$wpdb->esc_like( '_transient_wp_seo_mcp_' ) . '%',
-		$wpdb->esc_like( '_transient_timeout_wp_seo_mcp_' ) . '%'
+		$wpdb->esc_like( '_transient_timeout_wp_seo_mcp_' ) . '%',
+		$wpdb->esc_like( '_wp_seo_mcp_dcr_rl_' ) . '%',
+		$wpdb->esc_like( '_wp_seo_mcp_oa_lock_' ) . '%'
 	)
 );

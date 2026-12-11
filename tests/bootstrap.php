@@ -469,6 +469,12 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 				}
 				return null;
 			}
+			if ( preg_match( "/SELECT\s+option_value\s+FROM\s+wp_options\s+WHERE\s+option_name\s*=\s*'([^']+)'(?:\s+FOR\s+UPDATE)?/i", $query, $m ) ) {
+				$opt_name = stripslashes( $m[1] );
+				return array_key_exists( $opt_name, $GLOBALS['wp_test_options'] )
+					? (string) $GLOBALS['wp_test_options'][ $opt_name ]
+					: null;
+			}
 			return null;
 		}
 
@@ -1001,6 +1007,72 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 				}
 				return $deleted;
 			}
+			if ( preg_match( "/INSERT IGNORE INTO\s+wp_options\s*\(option_name,\s*option_value,\s*autoload\)\s*VALUES\s*\('([^']+)',\s*'([^']*)',\s*'[^']*'\)/i", $query, $m ) ) {
+				$opt_name = stripslashes( $m[1] );
+				$opt_val  = stripslashes( $m[2] );
+				if ( array_key_exists( $opt_name, $GLOBALS['wp_test_options'] ) ) {
+					return 0;
+				}
+				$GLOBALS['wp_test_options'][ $opt_name ] = $opt_val;
+				return 1;
+			}
+			if ( preg_match( "/UPDATE\s+wp_options\s+SET\s+option_value\s*=\s*CAST\(option_value AS UNSIGNED\)\s*\+\s*1\s+WHERE\s+option_name\s*=\s*'([^']+)'\s+AND\s+CAST\(option_value AS UNSIGNED\)\s*<\s*(\d+)/i", $query, $m ) ) {
+				$opt_name = stripslashes( $m[1] );
+				$max_val  = (int) $m[2];
+				if ( ! array_key_exists( $opt_name, $GLOBALS['wp_test_options'] ) ) {
+					return 0;
+				}
+				$cur = (int) $GLOBALS['wp_test_options'][ $opt_name ];
+				if ( $cur < $max_val ) {
+					$GLOBALS['wp_test_options'][ $opt_name ] = (string) ( $cur + 1 );
+					return 1;
+				}
+				return 0;
+			}
+			if ( preg_match( "/UPDATE\s+wp_options\s+SET\s+option_value\s*=\s*'([^']*)'\s+WHERE\s+option_name\s*=\s*'([^']+)'\s+AND\s+CAST\(SUBSTRING_INDEX\(option_value,\s*':',\s*1\)\s+AS\s+UNSIGNED\)\s*<=\s*(\d+)/i", $query, $m ) ) {
+				$new_val  = stripslashes( $m[1] );
+				$opt_name = stripslashes( $m[2] );
+				$cutoff   = (int) $m[3];
+				if ( ! array_key_exists( $opt_name, $GLOBALS['wp_test_options'] ) ) {
+					return 0;
+				}
+				$cur_raw = (string) $GLOBALS['wp_test_options'][ $opt_name ];
+				$cur_exp = (int) explode( ':', $cur_raw, 2 )[0];
+				if ( $cur_exp <= $cutoff ) {
+					$GLOBALS['wp_test_options'][ $opt_name ] = $new_val;
+					return 1;
+				}
+				return 0;
+			}
+			if ( preg_match( "/DELETE FROM\s+wp_options\s+WHERE\s+option_name\s*=\s*'([^']+)'\s+AND\s+option_value\s*=\s*'([^']*)'/i", $query, $m ) ) {
+				$opt_name = stripslashes( $m[1] );
+				$opt_val  = stripslashes( $m[2] );
+				if ( array_key_exists( $opt_name, $GLOBALS['wp_test_options'] ) && (string) $GLOBALS['wp_test_options'][ $opt_name ] === $opt_val ) {
+					unset( $GLOBALS['wp_test_options'][ $opt_name ] );
+					return 1;
+				}
+				return 0;
+			}
+			if ( preg_match( "/DELETE FROM\s+wp_options\s+WHERE\s+option_name\s*=\s*'([^']+)'/i", $query, $m ) ) {
+				$opt_name = stripslashes( $m[1] );
+				if ( array_key_exists( $opt_name, $GLOBALS['wp_test_options'] ) ) {
+					unset( $GLOBALS['wp_test_options'][ $opt_name ] );
+					return 1;
+				}
+				return 0;
+			}
+			if ( preg_match( "/DELETE FROM\s+wp_options\s+WHERE\s+option_name\s+LIKE\s*'([^']+)'\s+AND\s+option_name\s+NOT\s+LIKE\s*'([^']+)'/i", $query, $m ) ) {
+				$like_prefix = rtrim( str_replace( '\_', '_', stripslashes( $m[1] ) ), '%' );
+				$keep_prefix = rtrim( str_replace( '\_', '_', stripslashes( $m[2] ) ), '%' );
+				$deleted     = 0;
+				foreach ( array_keys( $GLOBALS['wp_test_options'] ) as $k ) {
+					if ( str_starts_with( (string) $k, $like_prefix ) && ! str_starts_with( (string) $k, $keep_prefix ) ) {
+						unset( $GLOBALS['wp_test_options'][ $k ] );
+						$deleted++;
+					}
+				}
+				return $deleted;
+			}
 			if ( preg_match( "/ALTER TABLE\s+([a-zA-Z0-9_]+)\s+DROP INDEX\s+([a-zA-Z0-9_]+)/i", $query ) ) {
 				$this->queries_log[] = $query;
 				return 1;
@@ -1429,6 +1501,13 @@ function wp_remote_retrieve_body( $res ): string {
 	return is_array( $res ) ? (string) ( $res['body'] ?? '' ) : '';
 }
 
+function wp_seo_mcp_test_oauth_get_auth_req_id( string $html ): string {
+	if ( preg_match( '/name="auth_req_id"\s+value="([^"]+)"/', $html, $m ) ) {
+		return html_entity_decode( $m[1], ENT_QUOTES, 'UTF-8' );
+	}
+	return '';
+}
+
 function wp_seo_mcp_test_reset(): void {
 	$GLOBALS['wp_test_options']         = [ 'blog_public' => '1' ];
 	$GLOBALS['wp_test_transients']      = [];
@@ -1457,9 +1536,11 @@ $GLOBALS['wp_test_locale']          = 'en_US';
 	$GLOBALS['wp_test_flush_rewrites_count'] = 0;
 	$GLOBALS['wp_test_gsc_index_cols']       = [];
 	$GLOBALS['wp_test_filters']              = [];
-	$_SERVER['HTTP_X_FORWARDED_PROTO']  = '';
-	$_SERVER['HTTP_CF_VISITOR']         = '';
-	$_SERVER['HTTP_AUTHORIZATION']      = '';
+	$_SERVER['HTTP_X_FORWARDED_PROTO']      = '';
+	$_SERVER['HTTP_X_FORWARDED_FOR']        = '';
+	$_SERVER['REMOTE_ADDR']                 = '127.0.0.1';
+	$_SERVER['HTTP_CF_VISITOR']             = '';
+	$_SERVER['HTTP_AUTHORIZATION']          = '';
 	$_SERVER['REDIRECT_HTTP_AUTHORIZATION'] = '';
 	$GLOBALS['wpdb']->reset();
 }

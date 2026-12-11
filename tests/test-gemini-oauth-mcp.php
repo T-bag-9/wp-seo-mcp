@@ -250,6 +250,9 @@ function run_gemini_oauth_mcp_tests(): void {
 	test_assert_same( 200, $consent_res->status, 'Admin GET authorize returns 200 consent UI' );
 	test_assert_true( false !== strpos( (string) $consent_res->data, 'Gemini Apps Developer Mode' ), 'Consent UI displays client name' );
 
+	$auth_req_id_1 = wp_seo_mcp_test_oauth_get_auth_req_id( (string) $consent_res->data );
+	test_assert_true( '' !== $auth_req_id_1, 'Consent UI embeds server-bound auth_req_id' );
+
 	// Admin POST approve -> 302 with code & state.
 	$approve_res = $oauth_server->handle_authorize(
 		new WP_REST_Request(
@@ -259,12 +262,9 @@ function run_gemini_oauth_mcp_tests(): void {
 			'/seo-mcp/v1/oauth/authorize',
 			[],
 			[
-				'client_id'             => $client_id,
-				'redirect_uri'          => $redirect_uri,
-				'response_type'         => 'code',
-				'code_challenge'        => $code_challenge,
-				'code_challenge_method' => 'S256',
-				'state'                 => 'st_123',
+				'auth_req_id'           => $auth_req_id_1,
+				'_scope_form_submitted' => '1',
+				'granted_scopes'        => [ 'read_only' ],
 				'decision'              => 'approve',
 			]
 		)
@@ -292,8 +292,24 @@ function run_gemini_oauth_mcp_tests(): void {
 	);
 	test_assert_same( 400, $bad_pkce_res->status, 'Wrong PKCE code_verifier returns 400' );
 
-	// Issue fresh code for valid token exchange.
-	$approve_res2 = $oauth_server->handle_authorize(
+	// Issue fresh code for valid token exchange (GET consent -> POST approve).
+	$consent_res2  = $oauth_server->handle_authorize(
+		new WP_REST_Request(
+			[],
+			'',
+			'GET',
+			'/seo-mcp/v1/oauth/authorize',
+			[
+				'client_id'             => $client_id,
+				'redirect_uri'          => $redirect_uri,
+				'response_type'         => 'code',
+				'code_challenge'        => $code_challenge,
+				'code_challenge_method' => 'S256',
+			]
+		)
+	);
+	$auth_req_id_2 = wp_seo_mcp_test_oauth_get_auth_req_id( (string) $consent_res2->data );
+	$approve_res2  = $oauth_server->handle_authorize(
 		new WP_REST_Request(
 			[],
 			'',
@@ -301,11 +317,9 @@ function run_gemini_oauth_mcp_tests(): void {
 			'/seo-mcp/v1/oauth/authorize',
 			[],
 			[
-				'client_id'             => $client_id,
-				'redirect_uri'          => $redirect_uri,
-				'response_type'         => 'code',
-				'code_challenge'        => $code_challenge,
-				'code_challenge_method' => 'S256',
+				'auth_req_id'           => $auth_req_id_2,
+				'_scope_form_submitted' => '1',
+				'granted_scopes'        => [ 'read_only' ],
 				'decision'              => 'approve',
 			]
 		)
@@ -399,13 +413,12 @@ function run_gemini_oauth_mcp_tests(): void {
 	test_assert_true( '' !== $sec_client_id && '' !== $sec_client_secret, 'Confidential client receives client_secret' );
 
 	$GLOBALS['wp_test_current_user_id'] = 1;
-	$sec_authz = $oauth_server->handle_authorize(
+	$sec_get = $oauth_server->handle_authorize(
 		new WP_REST_Request(
 			[],
 			'',
-			'POST',
+			'GET',
 			'/seo-mcp/v1/oauth/authorize',
-			[],
 			[
 				'client_id'             => $sec_client_id,
 				'redirect_uri'          => $redirect_uri,
@@ -413,6 +426,21 @@ function run_gemini_oauth_mcp_tests(): void {
 				'code_challenge'        => $code_challenge,
 				'code_challenge_method' => 'S256',
 				'scope'                 => 'read_only',
+			]
+		)
+	);
+	$sec_req_id = wp_seo_mcp_test_oauth_get_auth_req_id( (string) $sec_get->data );
+	$sec_authz  = $oauth_server->handle_authorize(
+		new WP_REST_Request(
+			[],
+			'',
+			'POST',
+			'/seo-mcp/v1/oauth/authorize',
+			[],
+			[
+				'auth_req_id'           => $sec_req_id,
+				'_scope_form_submitted' => '1',
+				'granted_scopes'        => [ 'read_only' ],
 				'decision'              => 'approve',
 			]
 		)
@@ -442,13 +470,12 @@ function run_gemini_oauth_mcp_tests(): void {
 	test_assert_same( 'invalid_client', $wrong_sec_res->data['error'] ?? '', 'Wrong client_secret error code is invalid_client' );
 
 	// Issue fresh code for confidential client with read_only scope.
-	$sec_authz2 = $oauth_server->handle_authorize(
+	$sec_get2 = $oauth_server->handle_authorize(
 		new WP_REST_Request(
 			[],
 			'',
-			'POST',
+			'GET',
 			'/seo-mcp/v1/oauth/authorize',
-			[],
 			[
 				'client_id'             => $sec_client_id,
 				'redirect_uri'          => $redirect_uri,
@@ -456,6 +483,21 @@ function run_gemini_oauth_mcp_tests(): void {
 				'code_challenge'        => $code_challenge,
 				'code_challenge_method' => 'S256',
 				'scope'                 => 'read_only',
+			]
+		)
+	);
+	$sec_req_id2 = wp_seo_mcp_test_oauth_get_auth_req_id( (string) $sec_get2->data );
+	$sec_authz2  = $oauth_server->handle_authorize(
+		new WP_REST_Request(
+			[],
+			'',
+			'POST',
+			'/seo-mcp/v1/oauth/authorize',
+			[],
+			[
+				'auth_req_id'           => $sec_req_id2,
+				'_scope_form_submitted' => '1',
+				'granted_scopes'        => [ 'read_only' ],
 				'decision'              => 'approve',
 			]
 		)
