@@ -76,12 +76,14 @@ class Yoast_Adapter implements SEO_Adapter_Interface {
 		if ( '' === $value ) {
 			delete_post_meta( $post_id, $meta_key );
 			clean_post_cache( $post_id );
+			$this->sync_post_indexable( $post_id );
 			return true;
 		}
 
 		$ok = false !== update_post_meta( $post_id, $meta_key, wp_slash( $value ) );
 		if ( $ok ) {
 			clean_post_cache( $post_id );
+			$this->sync_post_indexable( $post_id );
 		}
 		return $ok;
 	}
@@ -122,6 +124,7 @@ class Yoast_Adapter implements SEO_Adapter_Interface {
 			delete_post_meta( $post_id, '_yoast_wpseo_meta-robots-nofollow' );
 			delete_post_meta( $post_id, '_yoast_wpseo_meta-robots-adv' );
 			clean_post_cache( $post_id );
+			$this->sync_post_indexable( $post_id );
 			return true;
 		}
 
@@ -147,6 +150,7 @@ class Yoast_Adapter implements SEO_Adapter_Interface {
 		}
 
 		clean_post_cache( $post_id );
+		$this->sync_post_indexable( $post_id );
 		return true;
 	}
 
@@ -186,6 +190,7 @@ class Yoast_Adapter implements SEO_Adapter_Interface {
 		}
 
 		clean_post_cache( $post_id );
+		$this->sync_post_indexable( $post_id );
 		return true;
 	}
 
@@ -282,6 +287,7 @@ class Yoast_Adapter implements SEO_Adapter_Interface {
 		if ( function_exists( 'clean_term_cache' ) ) {
 			clean_term_cache( $term_id, $taxonomy );
 		}
+		$this->sync_term_indexable( $term_id, $taxonomy );
 
 		return true;
 	}
@@ -335,4 +341,73 @@ class Yoast_Adapter implements SEO_Adapter_Interface {
 	}
 
 	public function register_frontend_hooks(): void {}
+
+	/**
+	 * همگام‌سازی Indexable پست در Yoast SEO v14+ از طریق سرویس‌های رسمی YoastSEO() (بدون نوشتن مستقیم SQL).
+	 */
+	public function sync_post_indexable( int $post_id ): bool {
+		if ( $post_id <= 0 || ! function_exists( 'YoastSEO' ) ) {
+			return false;
+		}
+
+		return $this->sync_indexable_object(
+			$post_id,
+			'post',
+			'\\Yoast\\WP\\SEO\\Integrations\\Watchers\\Indexable_Post_Watcher'
+		);
+	}
+
+	/**
+	 * همگام‌سازی Indexable ترم تاکسونومی در Yoast SEO v14+ از طریق سرویس‌های رسمی YoastSEO().
+	 */
+	public function sync_term_indexable( int $term_id, string $taxonomy = '' ): bool {
+		if ( $term_id <= 0 || ! function_exists( 'YoastSEO' ) ) {
+			return false;
+		}
+
+		return $this->sync_indexable_object(
+			$term_id,
+			'term',
+			'\\Yoast\\WP\\SEO\\Integrations\\Watchers\\Indexable_Term_Watcher'
+		);
+	}
+
+	private function sync_indexable_object( int $object_id, string $object_type, string $watcher_class ): bool {
+		try {
+			$yoast = \YoastSEO();
+			if ( ! is_object( $yoast ) || ! isset( $yoast->classes ) || ! is_object( $yoast->classes ) || ! method_exists( $yoast->classes, 'get' ) ) {
+				return false;
+			}
+
+			// ۱. مسیر رسمی اصلی: Watcher اختصاصی Yoast برای بازسازی کامل Indexable.
+			if ( class_exists( $watcher_class ) ) {
+				$watcher = $yoast->classes->get( $watcher_class );
+				if ( is_object( $watcher ) && method_exists( $watcher, 'build_indexable' ) ) {
+					$watcher->build_indexable( $object_id );
+					return true;
+				}
+			}
+
+			// ۲. مسیر رسمی جایگزین: Indexable_Repository + Indexable_Builder در صورت نبود Watcher.
+			$repo_class    = '\\Yoast\\WP\\SEO\\Repositories\\Indexable_Repository';
+			$builder_class = '\\Yoast\\WP\\SEO\\Builders\\Indexable_Builder';
+			if ( class_exists( $repo_class ) && class_exists( $builder_class ) ) {
+				$repo    = $yoast->classes->get( $repo_class );
+				$builder = $yoast->classes->get( $builder_class );
+				if (
+					is_object( $repo ) && method_exists( $repo, 'find_by_id_and_type' )
+					&& is_object( $builder ) && method_exists( $builder, 'build_for_id_and_type' )
+				) {
+					$existing = $repo->find_by_id_and_type( $object_id, $object_type, false );
+					$builder->build_for_id_and_type( $object_id, $object_type, $existing ?: null );
+					return true;
+				}
+			}
+		} catch ( \Throwable $e ) {
+			// همگام‌سازی Indexable هرگز نباید عملیات ذخیره متا را دچار خطای Fatal کند.
+			return false;
+		}
+
+		return false;
+	}
 }

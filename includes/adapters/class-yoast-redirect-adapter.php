@@ -32,6 +32,41 @@ class Yoast_Redirect_Adapter implements Redirect_Adapter_Interface {
 	}
 
 	public function get_active_redirects( int $limit = 200 ): array {
+		$manager = $this->get_redirect_manager();
+		if ( null !== $manager && method_exists( $manager, 'get_redirects' ) ) {
+			try {
+				$redirects = $manager->get_redirects();
+				if ( is_array( $redirects ) ) {
+					$out   = [];
+					$count = 0;
+					foreach ( $redirects as $idx => $redirect ) {
+						if ( ! is_object( $redirect ) || ! method_exists( $redirect, 'get_origin' ) ) {
+							continue;
+						}
+						$origin = ltrim( (string) $redirect->get_origin(), '/' );
+						if ( '' === $origin ) {
+							continue;
+						}
+						$target = method_exists( $redirect, 'get_target' ) ? trim( (string) $redirect->get_target() ) : '';
+						$type   = method_exists( $redirect, 'get_type' ) ? (int) $redirect->get_type() : 301;
+						$out[]  = [
+							'id'          => $origin,
+							'patterns'    => [ '/' . $origin ],
+							'url_to'      => $target,
+							'header_code' => $type,
+						];
+						$count++;
+						if ( $count >= $limit ) {
+							break;
+						}
+					}
+					return $out;
+				}
+			} catch ( \Throwable $e ) {
+				// Fallback to option storage below if Yoast manager throws unexpectedly.
+			}
+		}
+
 		$rules = get_option( self::OPTION_KEY, [] );
 		if ( ! is_array( $rules ) ) {
 			return [];
@@ -81,11 +116,28 @@ class Yoast_Redirect_Adapter implements Redirect_Adapter_Interface {
 		}
 
 		$origin      = ltrim( (string) ( $payload['source_uri'] ?? '' ), '/' );
-		$target_url  = esc_url_raw( (string) ( $payload['target_url'] ?? '' ) );
 		$header_code = (int) ( $payload['header_code'] ?? 301 );
+		$target_url  = 410 === $header_code ? '' : esc_url_raw( (string) ( $payload['target_url'] ?? '' ) );
 
 		if ( '' === $origin ) {
 			return new WP_Error( 'mcp_invalid_redirect', 'Empty source_uri for Yoast redirect.' );
+		}
+
+		$manager = $this->get_redirect_manager();
+		if ( null !== $manager && method_exists( $manager, 'create_redirect' ) && class_exists( '\\WPSEO_Redirect' ) ) {
+			try {
+				$redirect = new \WPSEO_Redirect( $origin, $target_url, $header_code, 'plain' );
+				$created  = (bool) $manager->create_redirect( $redirect );
+				if ( ! $created ) {
+					return new WP_Error(
+						'mcp_yoast_redirect_failed',
+						'WPSEO_Redirect_Manager rejected the redirect (duplicate or invalid rule).'
+					);
+				}
+				return $origin;
+			} catch ( \Throwable $e ) {
+				return new WP_Error( 'mcp_yoast_redirect_failed', $e->getMessage() );
+			}
 		}
 
 		$rules = get_option( self::OPTION_KEY, [] );
@@ -111,6 +163,23 @@ class Yoast_Redirect_Adapter implements Redirect_Adapter_Interface {
 			return false;
 		}
 
+		$manager = $this->get_redirect_manager();
+		if ( null !== $manager && method_exists( $manager, 'get_redirects' ) && method_exists( $manager, 'delete_redirects' ) ) {
+			try {
+				$redirects = $manager->get_redirects();
+				if ( is_array( $redirects ) ) {
+					foreach ( $redirects as $redirect ) {
+						if ( is_object( $redirect ) && method_exists( $redirect, 'get_origin' ) && ltrim( (string) $redirect->get_origin(), '/' ) === $needle ) {
+							return (bool) $manager->delete_redirects( [ $redirect ] );
+						}
+					}
+					return false;
+				}
+			} catch ( \Throwable $e ) {
+				return false;
+			}
+		}
+
 		$rules = get_option( self::OPTION_KEY, [] );
 		if ( ! is_array( $rules ) ) {
 			return false;
@@ -132,5 +201,20 @@ class Yoast_Redirect_Adapter implements Redirect_Adapter_Interface {
 
 		update_option( self::OPTION_KEY, array_values( $filtered ) );
 		return true;
+	}
+
+	/**
+	 * دریافت نمونه رسمی WPSEO_Redirect_Manager در صورت نصب و فعال بودن Yoast SEO Premium.
+	 */
+	private function get_redirect_manager(): ?object {
+		if ( ! class_exists( '\\WPSEO_Redirect_Manager' ) || ! class_exists( '\\WPSEO_Redirect' ) ) {
+			return null;
+		}
+
+		try {
+			return new \WPSEO_Redirect_Manager( 'plain' );
+		} catch ( \Throwable $e ) {
+			return null;
+		}
 	}
 }
