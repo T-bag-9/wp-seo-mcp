@@ -4,7 +4,7 @@ Tags: seo, mcp, ai, rank-math, yoast, elementor, gutenberg, woocommerce
 Requires at least: 6.0
 Tested up to: 6.9
 Requires PHP: 8.3
-Stable tag: 3.4.0
+Stable tag: 3.5.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -28,6 +28,11 @@ Key capabilities:
 * WordPress Multisite: Supported via per-site activation only (Network Activation is intentionally blocked to enforce per-site credential, OAuth, GSC, and database table isolation)
 
 == Changelog ==
+
+= 3.5.0 =
+* Yoast SEO Integration: Added official YoastSEO() Indexable synchronization (Indexable_Post_Watcher / Indexable_Term_Watcher with Indexable_Repository + Indexable_Builder fallback and exception isolation, zero direct SQL) after meta, robots, social, and term updates; routed Yoast_Redirect_Adapter read/create/rollback operations through WPSEO_Redirect_Manager when Yoast SEO Premium is active.
+* Shared Hosting Performance: Replaced unconditional frontend OAuth_Server loading with lightweight /.well-known/oauth-* lazy hooks; scoped OAuth_Server::maybe_serve_html_response() strictly to /seo-mcp/v1/ REST routes; enforced 8-second default time budgets with graceful partial reporting in Internal_Link_Engine and Incident_Triage_Engine.
+* Multisite Governance: Defined WP_SEO_MCP_MULTISITE_POLICY=per_site_only, blocked Network Activation before dbDelta with admin/network notices, and made deactivation and uninstall cleanup iterate all Multisite subsites safely via switch_to_blog()/restore_current_blog().
 
 = 3.4.0 =
 * MCP Protocol: Added hybrid Stateful/Stateless Mcp-Session-Id persistence (actor-bound transients on initialize) and real session teardown on HTTP DELETE.
