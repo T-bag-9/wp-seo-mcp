@@ -2,10 +2,10 @@
 /**
  * Plugin Name: WP SEO MCP
  * Description: Standalone Model Context Protocol (MCP) server for AI-assisted WordPress SEO auditing and safe metadata management.
- * Version:     3.3.0
+ * Version:     3.3.1
  * Author:      Custom Developer
  * Requires at least: 6.0
- * Requires PHP: 7.4
+ * Requires PHP: 8.3
  * License:     GPL-2.0-or-later
  * Text Domain: wp-seo-mcp
  */
@@ -18,7 +18,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'WP_SEO_MCP_VERSION', '3.3.0' );
+define( 'WP_SEO_MCP_VERSION', '3.3.1' );
+define( 'WP_SEO_MCP_MIN_PHP', '8.3.0' );
 define( 'WP_SEO_MCP_DB_VERSION', '2.3.0' );
 define( 'WP_SEO_MCP_FILE', __FILE__ );
 define( 'WP_SEO_MCP_DIR', plugin_dir_path( __FILE__ ) );
@@ -66,9 +67,60 @@ function get_settings(): array {
 }
 
 /**
+ * بررسی سازگاری نسخه PHP با حداقل نسخه رسمی افزونه (PHP 8.3+).
+ */
+function is_php_version_supported( ?string $php_version = null ): bool {
+	if ( null !== $php_version ) {
+		return version_compare( $php_version, WP_SEO_MCP_MIN_PHP, '>=' );
+	}
+	if ( defined( 'WP_SEO_MCP_TEST_MODE' ) && WP_SEO_MCP_TEST_MODE ) {
+		if ( isset( $GLOBALS['wp_test_php_version'] ) && is_string( $GLOBALS['wp_test_php_version'] ) && '' !== $GLOBALS['wp_test_php_version'] ) {
+			return version_compare( $GLOBALS['wp_test_php_version'], WP_SEO_MCP_MIN_PHP, '>=' );
+		}
+		return true;
+	}
+	return version_compare( PHP_VERSION, WP_SEO_MCP_MIN_PHP, '>=' );
+}
+
+/**
+ * نمایش هشدار مدیریتی هنگام اجرای افزونه روی نسخه PHP پایین‌تر از 8.3.
+ */
+function render_php_version_notice(): void {
+	if ( function_exists( 'current_user_can' ) && ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	$active_php = ( defined( 'WP_SEO_MCP_TEST_MODE' ) && WP_SEO_MCP_TEST_MODE && isset( $GLOBALS['wp_test_php_version'] ) && is_string( $GLOBALS['wp_test_php_version'] ) && '' !== $GLOBALS['wp_test_php_version'] )
+		? $GLOBALS['wp_test_php_version']
+		: PHP_VERSION;
+	printf(
+		'<div class="notice notice-error"><p><strong>WP SEO MCP</strong> requires PHP <strong>%s</strong> or higher. Your server is running PHP <strong>%s</strong>. The plugin has paused initialization to prevent runtime errors.</p></div>',
+		esc_html( WP_SEO_MCP_MIN_PHP ),
+		esc_html( $active_php )
+	);
+}
+
+/**
  * هوک فعال‌سازی: ایجاد جدول لاگ/Rollback و ذخیره تنظیمات اولیه.
  */
 function activate_plugin(): void {
+	if ( ! is_php_version_supported() ) {
+		if ( function_exists( 'deactivate_plugins' ) && function_exists( 'plugin_basename' ) ) {
+			deactivate_plugins( plugin_basename( __FILE__ ) );
+		}
+		if ( function_exists( 'wp_die' ) && ( ! defined( 'WP_SEO_MCP_TEST_MODE' ) || ! WP_SEO_MCP_TEST_MODE ) ) {
+			wp_die(
+				sprintf(
+					'WP SEO MCP requires PHP %s or higher (detected: %s).',
+					esc_html( WP_SEO_MCP_MIN_PHP ),
+					esc_html( PHP_VERSION )
+				),
+				'Plugin Activation Error',
+				[ 'back_link' => true ]
+			);
+		}
+		return;
+	}
+
 	global $wpdb;
 
 	$table_name      = $wpdb->prefix . 'seo_mcp_logs';
@@ -555,6 +607,11 @@ function boot_mcp_runtime( bool $force_fresh = false ): array {
  * راه‌اندازی سبک افزونه روی plugins_loaded با اولویت 20 برای به حداقل رساندن سربار فرانت‌اند.
  */
 function bootstrap(): void {
+	if ( ! is_php_version_supported() ) {
+		add_action( 'admin_notices', __NAMESPACE__ . '\\render_php_version_notice' );
+		return;
+	}
+
 	maybe_upgrade_db();
 
 	$adapter = Adapters\Native_Adapter::detect_active_adapter();

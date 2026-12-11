@@ -1536,6 +1536,7 @@ $GLOBALS['wp_test_locale']          = 'en_US';
 	$GLOBALS['wp_test_flush_rewrites_count'] = 0;
 	$GLOBALS['wp_test_gsc_index_cols']       = [];
 	$GLOBALS['wp_test_filters']              = [];
+	$GLOBALS['wp_test_php_version']          = null;
 	$_SERVER['HTTP_X_FORWARDED_PROTO']      = '';
 	$_SERVER['HTTP_X_FORWARDED_FOR']        = '';
 	$_SERVER['REMOTE_ADDR']                 = '127.0.0.1';
