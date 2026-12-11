@@ -16,6 +16,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 if ( ! class_exists( Auth::class ) ) {
 	require_once __DIR__ . '/class-auth.php';
 }
+if ( ! class_exists( Atomic_Lock::class ) && file_exists( __DIR__ . '/class-atomic-lock.php' ) ) {
+	require_once __DIR__ . '/class-atomic-lock.php';
+}
 if ( ! class_exists( Secret_Vault::class ) && file_exists( __DIR__ . '/class-secret-vault.php' ) ) {
 	require_once __DIR__ . '/class-secret-vault.php';
 }
@@ -1354,169 +1357,28 @@ class OAuth_Server {
 		return false;
 	}
 
-	/**
-	 * Acquire an owner-identified atomic lock backed strictly by MySQL {$wpdb->options}.
-	 *
-	 * Why DB-backed even when Redis/Memcached is enabled:
-	 * WordPress wp_cache_* lacks an atomic compare-and-delete primitive, and object caches may evict
-	 * keys under memory pressure. MySQL INSERT IGNORE + conditional UPDATE + WHERE option_value = %s
-	 * DELETE guarantee single-query atomic takeover and owner-verified release across all hosts.
-	 *
-	 * @return string|null Exact lock value ("{expires_at}:{owner_token}") on success, or null on failure.
-	 */
 	public static function acquire_atomic_lock( string $lock_key, int $ttl_sec = self::LOCK_TTL_SECONDS, int $max_wait_ms = 1500 ): ?string {
-		global $wpdb;
-		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) || empty( $wpdb->options ) ) {
-			return null;
-		}
-
-		$owner_token = bin2hex( random_bytes( 8 ) );
-		$deadline    = microtime( true ) + ( max( 0, $max_wait_ms ) / 1000.0 );
-
-		do {
-			$now        = time();
-			$expires_at = $now + max( 1, $ttl_sec );
-			$lock_value = $expires_at . ':' . $owner_token;
-
-			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-			$inserted = (int) $wpdb->query(
-				$wpdb->prepare(
-					"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
-					$lock_key,
-					$lock_value
-				)
-			);
-			if ( 1 === $inserted ) {
-				return $lock_value;
-			}
-
-			// Atomic stale-lock takeover: strictly compares parsed expiration timestamp before ':'.
-			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-			$taken = (int) $wpdb->query(
-				$wpdb->prepare(
-					"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d",
-					$lock_value,
-					$lock_key,
-					$now
-				)
-			);
-			if ( 1 === $taken ) {
-				return $lock_value;
-			}
-
-			if ( $max_wait_ms <= 0 || microtime( true ) >= $deadline ) {
-				break;
-			}
-			usleep( 50000 );
-		} while ( microtime( true ) < $deadline );
-
-		return null;
+		return Atomic_Lock::acquire( $lock_key, $ttl_sec, $max_wait_ms );
 	}
 
-	/**
-	 * Atomically release a lock ONLY if the stored option_value still matches the caller's exact lock_value.
-	 * Prevents a stalled worker whose lock expired from deleting another worker's active lock.
-	 */
 	public static function release_atomic_lock( string $lock_key, string $lock_value ): bool {
-		if ( '' === $lock_key || '' === $lock_value ) {
-			return false;
-		}
-
-		global $wpdb;
-		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) || empty( $wpdb->options ) ) {
-			return false;
-		}
-
-		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$deleted = (int) $wpdb->query(
-			$wpdb->prepare(
-				"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
-				$lock_key,
-				$lock_value
-			)
-		);
-
-		return 1 === $deleted;
+		return Atomic_Lock::release( $lock_key, $lock_value );
 	}
 
-	/**
-	 * Verify that the caller still owns an unexpired lock in {$wpdb->options}.
-	 * When called inside a MySQL InnoDB transaction, SELECT ... FOR UPDATE fences out
-	 * concurrent stale-lock takeovers until COMMIT/ROLLBACK completes.
-	 */
 	public static function assert_atomic_lock_held( string $lock_key, string $lock_value ): bool {
-		if ( '' === $lock_key || '' === $lock_value || ! str_contains( $lock_value, ':' ) ) {
-			return false;
-		}
-
-		$expires_at = (int) explode( ':', $lock_value, 2 )[0];
-		if ( $expires_at <= time() ) {
-			return false;
-		}
-
-		global $wpdb;
-		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) || empty( $wpdb->options ) ) {
-			return false;
-		}
-
-		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$stored = $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s FOR UPDATE",
-				$lock_key
-			)
-		);
-
-		return is_string( $stored ) && hash_equals( $lock_value, $stored );
+		return Atomic_Lock::assert_held( $lock_key, $lock_value );
 	}
 
-	/**
-	 * Execute a write callback inside a database transaction fenced by owner-verified lock check.
-	 * Prevents a stalled worker whose lease expired from overwriting newer state committed by another worker.
-	 */
 	public static function commit_under_verified_lock( string $lock_key, string $lock_value, callable $writer ): bool {
-		global $wpdb;
-		$has_db = isset( $wpdb ) && is_object( $wpdb ) && ! empty( $wpdb->options );
-
-		if ( $has_db ) {
-			$wpdb->query( 'START TRANSACTION' );
-		}
-
-		try {
-			if ( ! self::assert_atomic_lock_held( $lock_key, $lock_value ) ) {
-				if ( $has_db ) {
-					$wpdb->query( 'ROLLBACK' );
-				}
-				return false;
-			}
-
-			$writer();
-
-			if ( $has_db ) {
-				$wpdb->query( 'COMMIT' );
-			}
-			return true;
-		} catch ( \Throwable $e ) {
-			if ( $has_db ) {
-				$wpdb->query( 'ROLLBACK' );
-			}
-			throw $e;
-		}
+		return Atomic_Lock::commit_under_lock( $lock_key, $lock_value, $writer );
 	}
 
 	private static function flush_option_cache( string $option_key ): void {
-		if ( function_exists( 'wp_cache_delete' ) ) {
-			wp_cache_delete( $option_key, 'options' );
-			wp_cache_delete( 'notoptions', 'options' );
-		}
+		Atomic_Lock::flush_option_cache( $option_key );
 	}
 
 	private static function flush_transient_cache( string $transient_key ): void {
-		if ( function_exists( 'wp_cache_delete' ) ) {
-			wp_cache_delete( '_transient_' . $transient_key, 'options' );
-			wp_cache_delete( '_transient_timeout_' . $transient_key, 'options' );
-			wp_cache_delete( 'notoptions', 'options' );
-		}
+		Atomic_Lock::flush_transient_cache( $transient_key );
 	}
 
 	/**

@@ -87,6 +87,7 @@ require_once __DIR__ . '/test-wave17a-woo-revenue-intelligence.php';
 require_once __DIR__ . '/test-wave17b-mainwp-bridge-v330.php';
 require_once __DIR__ . '/test-batch1-oauth-hardening.php';
 require_once __DIR__ . '/test-mission2-mutation-reliability.php';
+require_once __DIR__ . '/test-mission3-bridges-and-portal.php';
 
 $suites = [
 	'Security & Auth'       => 'run_security_auth_tests',
@@ -138,6 +139,7 @@ $suites = [
 	'Wave 17B MainWP Bridge v3.3'=> 'run_wave17b_mainwp_bridge_v330_tests',
 	'Batch 1 OAuth Hardening'   => 'run_batch1_oauth_hardening_tests',
 	'Mission 2 Mutation Bus'    => 'run_mission2_mutation_reliability_tests',
+	'Mission 3 Bridges & Portal'=> 'run_mission3_bridges_and_portal_tests',
 ];
 
 foreach ( $suites as $label => $fn ) {

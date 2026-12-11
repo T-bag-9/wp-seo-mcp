@@ -3,10 +3,12 @@ declare(strict_types=1);
 
 namespace WP_SEO_MCP\Integrations;
 
+use Throwable;
 use WP_Error;
 use WP_REST_Request;
 use WP_REST_Response;
 use WP_REST_Server;
+use WP_SEO_MCP\Security\Atomic_Lock;
 use WP_SEO_MCP\Security\Audit_Logger;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -22,6 +24,11 @@ class Client_Approval_Portal {
 	public const RATE_LIMIT_WINDOW  = 300;
 	public const DEFAULT_TTL_HOURS  = 72;
 	public const MAX_TTL_HOURS      = 168;
+	public const STATUS_PENDING     = 'pending';
+	public const STATUS_CLAIMED     = 'claimed';
+	public const STATUS_COMPLETED   = 'completed';
+	public const STATUS_FAILED      = 'failed';
+	public const LOCK_KEY           = '_wp_seo_mcp_lock_approval_tokens';
 
 	private Audit_Logger $logger;
 
@@ -80,24 +87,48 @@ class Client_Approval_Portal {
 		$sig         = hash_hmac( 'sha256', $payload_b64, self::get_signing_secret() );
 		$token       = $payload_b64 . '.' . $sig;
 
-		$store = $this->load_tokens_store();
-		// پاکسازی توکن‌های منقضی‌شده هنگام صدور جدید.
-		foreach ( $store as $k => $meta ) {
-			if ( ! is_array( $meta ) || (int) ( $meta['exp'] ?? 0 ) < $now ) {
-				unset( $store[ $k ] );
-			}
+		$lock_val = Atomic_Lock::acquire( self::LOCK_KEY, Atomic_Lock::LOCK_TTL_SECONDS );
+		if ( null === $lock_val ) {
+			return new WP_Error( 'mcp_approval_store_busy', 'Approval token store is busy. Please retry shortly.' );
 		}
 
-		$store[ $jti ] = [
-			'batch_id'     => $clean_batch,
-			'client_label' => sanitize_text_field( $client_label ),
-			'created_at'   => gmdate( 'Y-m-d H:i:s', $now ),
-			'exp'          => $exp,
-			'used'         => false,
-			'used_at'      => '',
-			'decision'     => '',
-		];
-		update_option( self::TOKENS_OPTION_KEY, $store, false );
+		try {
+			Atomic_Lock::flush_option_cache( self::TOKENS_OPTION_KEY );
+			$store = $this->load_tokens_store();
+			// پاکسازی توکن‌های منقضی‌شده هنگام صدور جدید.
+			foreach ( $store as $k => $meta ) {
+				if ( ! is_array( $meta ) || (int) ( $meta['exp'] ?? 0 ) < $now ) {
+					unset( $store[ $k ] );
+				}
+			}
+
+			$store[ $jti ] = [
+				'batch_id'       => $clean_batch,
+				'client_label'   => sanitize_text_field( $client_label ),
+				'created_at'     => gmdate( 'Y-m-d H:i:s', $now ),
+				'exp'            => $exp,
+				'status'         => self::STATUS_PENDING,
+				'execution_id'   => '',
+				'claimed_at'     => '',
+				'completed_at'   => '',
+				'result_summary' => null,
+				'used'           => false,
+				'used_at'        => '',
+				'decision'       => '',
+			];
+			$committed = Atomic_Lock::commit_under_lock(
+				self::LOCK_KEY,
+				$lock_val,
+				static function () use ( $store ): void {
+					update_option( self::TOKENS_OPTION_KEY, $store, false );
+				}
+			);
+			if ( ! $committed ) {
+				return new WP_Error( 'mcp_approval_store_busy', 'Could not persist approval token under verified lock. Please retry.' );
+			}
+		} finally {
+			Atomic_Lock::release( self::LOCK_KEY, $lock_val );
+		}
 
 		$portal_url = rtrim( home_url( '/wp-json/' . self::REST_NAMESPACE . self::ROUTE ), '/' )
 			. '?token=' . rawurlencode( $token ) . '&format=html';
@@ -153,7 +184,11 @@ class Client_Approval_Portal {
 		}
 
 		$record = $store[ $jti ];
-		if ( ! empty( $record['used'] ) ) {
+		$status = (string) ( $record['status'] ?? ( ! empty( $record['used'] ) ? self::STATUS_COMPLETED : self::STATUS_PENDING ) );
+		if ( self::STATUS_CLAIMED === $status ) {
+			return new WP_Error( 'mcp_approval_token_claimed', 'This approval link is currently being processed or was interrupted.' );
+		}
+		if ( self::STATUS_PENDING !== $status || ! empty( $record['used'] ) ) {
 			return new WP_Error( 'mcp_approval_token_used', 'This one-time approval link has already been used.' );
 		}
 
@@ -193,10 +228,7 @@ class Client_Approval_Portal {
 			return new WP_REST_Response(
 				$html,
 				200,
-				[
-					'Content-Type' => 'text/html; charset=utf-8',
-					'X-Robots-Tag' => 'noindex, nofollow',
-				]
+				$this->get_portal_headers( 'text/html; charset=utf-8' )
 			);
 		}
 
@@ -209,17 +241,17 @@ class Client_Approval_Portal {
 				'items'         => $this->format_items_for_review( $items ),
 			],
 			200,
-			[ 'X-Robots-Tag' => 'noindex, nofollow' ]
+			$this->get_portal_headers()
 		);
 	}
 
 	/**
-	 * اعمال تصمیم کارفرما (approve یا reject) و مصرف یک‌بارمصرف توکن.
+	 * اعمال تصمیم کارفرما (approve یا reject) با ماشین حالت اتمیک pending -> claimed -> completed / failed.
 	 */
 	public function handle_post( WP_REST_Request $request ): WP_REST_Response {
 		$rl = $this->check_rate_limit( $request );
 		if ( is_wp_error( $rl ) ) {
-			return new WP_REST_Response( [ 'error' => $rl->get_error_code(), 'message' => $rl->get_error_message() ], 429 );
+			return new WP_REST_Response( [ 'error' => $rl->get_error_code(), 'message' => $rl->get_error_message() ], 429, $this->get_portal_headers() );
 		}
 
 		$body     = json_decode( (string) $request->get_body(), true );
@@ -228,20 +260,24 @@ class Client_Approval_Portal {
 		$decision = sanitize_key( (string) ( $body['decision'] ?? $request->get_param( 'decision' ) ?? '' ) );
 
 		if ( ! in_array( $decision, [ 'approve', 'reject' ], true ) ) {
-			return new WP_REST_Response( [ 'error' => 'mcp_invalid_decision', 'message' => 'decision must be approve or reject.' ], 400 );
+			return new WP_REST_Response( [ 'error' => 'mcp_invalid_decision', 'message' => 'decision must be approve or reject.' ], 400, $this->get_portal_headers() );
 		}
 
-		$ver = $this->verify_token( $token );
-		if ( is_wp_error( $ver ) ) {
-			return new WP_REST_Response( [ 'error' => $ver->get_error_code(), 'message' => $ver->get_error_message() ], 403 );
+		// فاز ۱: اعتبارسنجی و Claim اتمیک توکن پیش از اجرای عملیات (pending -> claimed).
+		$claim = $this->claim_token( $token, $decision );
+		if ( is_wp_error( $claim ) ) {
+			$code   = $claim->get_error_code();
+			$status = 'mcp_approval_store_busy' === $code ? 503 : ( 'mcp_approval_token_claimed' === $code ? 409 : 403 );
+			return new WP_REST_Response( [ 'error' => $code, 'message' => $claim->get_error_message() ], $status, $this->get_portal_headers() );
 		}
 
-		$batch_id = (string) $ver['batch_id'];
-		$jti      = (string) $ver['jti'];
-		$items    = $this->get_pending_logs_for_batch( $batch_id );
-		$log_ids  = array_values( array_filter( array_map( static fn( array $r ): int => (int) ( $r['id'] ?? 0 ), $items ) ) );
+		$batch_id     = (string) $claim['batch_id'];
+		$jti          = (string) $claim['jti'];
+		$execution_id = (string) $claim['execution_id'];
+		$items        = $this->get_pending_logs_for_batch( $batch_id );
+		$log_ids      = array_values( array_filter( array_map( static fn( array $r ): int => (int) ( $r['id'] ?? 0 ), $items ) ) );
 
-		// اجرای تصمیم با کاربر مقیدشده افزونه (بدون نیاز به ورود کارفرما به wp-admin).
+		// فاز ۲: اجرای تصمیم با کاربر مقیدشده افزونه (بدون نگه داشتن قفل توکن حین اجرای عملیات).
 		$settings      = \WP_SEO_MCP\get_settings();
 		$bound_user_id = (int) ( $settings['bound_user_id'] ?? 0 );
 		$prev_user_id  = function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
@@ -249,28 +285,59 @@ class Client_Approval_Portal {
 			wp_set_current_user( $bound_user_id );
 		}
 
+		$outcome      = null;
+		$exec_error   = '';
+		$final_status = self::STATUS_COMPLETED;
+
 		try {
 			$outcome = 'approve' === $decision
 				? $this->logger->bulk_apply_staged( $log_ids )
 				: $this->logger->bulk_reject_staged( $log_ids );
+			$s_cnt   = (int) ( $outcome['success_count'] ?? 0 );
+			$f_cnt   = (int) ( $outcome['failed_count'] ?? 0 );
+			if ( $f_cnt > 0 && 0 === $s_cnt ) {
+				$final_status = self::STATUS_FAILED;
+			}
+		} catch ( Throwable $e ) {
+			$final_status = self::STATUS_FAILED;
+			$exec_error   = $e->getMessage();
 		} finally {
 			if ( $bound_user_id > 0 && function_exists( 'wp_set_current_user' ) ) {
 				wp_set_current_user( $prev_user_id );
 			}
 		}
 
-		// مصرف قطعی توکن (یک‌بارمصرف).
-		$store = $this->load_tokens_store();
-		if ( isset( $store[ $jti ] ) && is_array( $store[ $jti ] ) ) {
-			$store[ $jti ]['used']     = true;
-			$store[ $jti ]['used_at']  = gmdate( 'Y-m-d H:i:s' );
-			$store[ $jti ]['decision'] = $decision;
-			update_option( self::TOKENS_OPTION_KEY, $store, false );
+		$succeeded_ids = is_array( $outcome ) ? (array) ( $outcome['succeeded_ids'] ?? [] ) : [];
+		$errors        = is_array( $outcome ) ? (array) ( $outcome['errors'] ?? [] ) : [];
+
+		// فاز ۳: ثبت وضعیت نهایی (claimed -> completed / failed) فقط با مالکیت execution_id.
+		$this->finalize_token(
+			$jti,
+			$execution_id,
+			$final_status,
+			[
+				'processed_count' => count( $log_ids ),
+				'success_count'   => count( $succeeded_ids ),
+				'failed_count'    => count( $errors ),
+				'error_message'   => $exec_error,
+			]
+		);
+
+		if ( '' !== $exec_error ) {
+			return new WP_REST_Response(
+				[
+					'error'        => 'mcp_approval_execution_failed',
+					'message'      => $exec_error,
+					'batch_id'     => $batch_id,
+					'execution_id' => $execution_id,
+					'status'       => self::STATUS_FAILED,
+				],
+				500,
+				$this->get_portal_headers()
+			);
 		}
 
-		$succeeded_ids = $outcome['succeeded_ids'] ?? [];
-		$errors        = $outcome['errors'] ?? [];
-		$format        = sanitize_key( (string) ( $body['format'] ?? $request->get_param( 'format' ) ?? 'json' ) );
+		$format = sanitize_key( (string) ( $body['format'] ?? $request->get_param( 'format' ) ?? 'json' ) );
 
 		if ( 'html' === $format ) {
 			$label_fa = 'approve' === $decision ? 'تایید و اعمال شد' : 'رد شد';
@@ -287,10 +354,7 @@ class Client_Approval_Portal {
 			return new WP_REST_Response(
 				$html,
 				200,
-				[
-					'Content-Type' => 'text/html; charset=utf-8',
-					'X-Robots-Tag' => 'noindex, nofollow',
-				]
+				$this->get_portal_headers( 'text/html; charset=utf-8' )
 			);
 		}
 
@@ -298,14 +362,124 @@ class Client_Approval_Portal {
 			[
 				'batch_id'        => $batch_id,
 				'decision'        => $decision,
+				'status'          => $final_status,
+				'execution_id'    => $execution_id,
 				'token_consumed'  => true,
 				'processed_count' => count( $log_ids ),
 				'succeeded_ids'   => $succeeded_ids,
 				'errors'          => $errors,
 			],
 			200,
-			[ 'X-Robots-Tag' => 'noindex, nofollow' ]
+			$this->get_portal_headers()
 		);
+	}
+
+	/**
+	 * Atomically verify and transition a pending approval token to STATUS_CLAIMED before executing changes.
+	 *
+	 * @return array{jti: string, batch_id: string, execution_id: string}|WP_Error
+	 */
+	private function claim_token( string $token, string $decision ) {
+		$lock_val = Atomic_Lock::acquire( self::LOCK_KEY, Atomic_Lock::LOCK_TTL_SECONDS );
+		if ( null === $lock_val ) {
+			return new WP_Error( 'mcp_approval_store_busy', 'Approval token store is busy. Please retry shortly.' );
+		}
+
+		try {
+			Atomic_Lock::flush_option_cache( self::TOKENS_OPTION_KEY );
+			$ver = $this->verify_token( $token );
+			if ( is_wp_error( $ver ) ) {
+				return $ver;
+			}
+
+			$jti          = (string) $ver['jti'];
+			$batch_id     = (string) $ver['batch_id'];
+			$execution_id = 'exec_' . bin2hex( random_bytes( 8 ) );
+			$now_str      = gmdate( 'Y-m-d H:i:s' );
+
+			$store = $this->load_tokens_store();
+			if ( ! isset( $store[ $jti ] ) || ! is_array( $store[ $jti ] ) ) {
+				return new WP_Error( 'mcp_approval_token_revoked', 'This approval link is no longer active.' );
+			}
+
+			$store[ $jti ]['status']       = self::STATUS_CLAIMED;
+			$store[ $jti ]['execution_id'] = $execution_id;
+			$store[ $jti ]['claimed_at']   = $now_str;
+			$store[ $jti ]['decision']     = $decision;
+			$store[ $jti ]['used']         = true;
+			$store[ $jti ]['used_at']      = $now_str;
+
+			$committed = Atomic_Lock::commit_under_lock(
+				self::LOCK_KEY,
+				$lock_val,
+				static function () use ( $store ): void {
+					update_option( self::TOKENS_OPTION_KEY, $store, false );
+				}
+			);
+			if ( ! $committed ) {
+				return new WP_Error( 'mcp_approval_store_busy', 'Approval token claim lock expired. Please retry.' );
+			}
+
+			return [
+				'jti'          => $jti,
+				'batch_id'     => $batch_id,
+				'execution_id' => $execution_id,
+			];
+		} finally {
+			Atomic_Lock::release( self::LOCK_KEY, $lock_val );
+		}
+	}
+
+	/**
+	 * Transition a claimed approval token to completed or failed, strictly verified by execution_id.
+	 *
+	 * @param array<string, mixed> $result_summary
+	 */
+	private function finalize_token( string $jti, string $execution_id, string $final_status, array $result_summary ): void {
+		$lock_val = Atomic_Lock::acquire( self::LOCK_KEY, Atomic_Lock::LOCK_TTL_SECONDS );
+		if ( null === $lock_val ) {
+			return;
+		}
+
+		try {
+			Atomic_Lock::flush_option_cache( self::TOKENS_OPTION_KEY );
+			$store = $this->load_tokens_store();
+			if ( ! isset( $store[ $jti ] ) || ! is_array( $store[ $jti ] ) ) {
+				return;
+			}
+			if ( ! hash_equals( $execution_id, (string) ( $store[ $jti ]['execution_id'] ?? '' ) ) ) {
+				return;
+			}
+
+			$store[ $jti ]['status']         = $final_status;
+			$store[ $jti ]['completed_at']   = gmdate( 'Y-m-d H:i:s' );
+			$store[ $jti ]['result_summary'] = $result_summary;
+
+			Atomic_Lock::commit_under_lock(
+				self::LOCK_KEY,
+				$lock_val,
+				static function () use ( $store ): void {
+					update_option( self::TOKENS_OPTION_KEY, $store, false );
+				}
+			);
+		} finally {
+			Atomic_Lock::release( self::LOCK_KEY, $lock_val );
+		}
+	}
+
+	/**
+	 * @return array<string, string>
+	 */
+	private function get_portal_headers( string $content_type = '' ): array {
+		$headers = [
+			'X-Robots-Tag'    => 'noindex, nofollow',
+			'Cache-Control'   => 'no-store',
+			'Referrer-Policy' => 'no-referrer',
+		];
+		if ( '' !== $content_type ) {
+			$headers['Content-Type'] = $content_type;
+		}
+		return $headers;
 	}
 
 	/**
@@ -327,13 +501,7 @@ class Client_Approval_Portal {
 	 * @return array<int, array<string, mixed>>
 	 */
 	private function get_pending_logs_for_batch( string $batch_id ): array {
-		$all = $this->logger->get_logs( 200, Audit_Logger::STATUS_PENDING );
-		return array_values(
-			array_filter(
-				$all,
-				static fn( array $row ): bool => (string) ( $row['batch_id'] ?? '' ) === $batch_id
-			)
-		);
+		return array_reverse( $this->logger->get_logs_by_batch( $batch_id, Audit_Logger::STATUS_PENDING ) );
 	}
 
 	/**

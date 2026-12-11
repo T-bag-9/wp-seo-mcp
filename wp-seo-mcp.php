@@ -248,15 +248,31 @@ function activate_plugin(): void {
 register_activation_hook( __FILE__, __NAMESPACE__ . '\\activate_plugin' );
 
 /**
- * ارتقای خودکار ساختار دیتابیس هنگام به‌روزرسانی افزونه.
+ * ارتقای خودکار ساختار دیتابیس هنگام به‌روزرسانی افزونه با قفل اتمیک مالک‌محور (جلوگیری از اجرای هم‌زمان dbDelta).
  */
 function maybe_upgrade_db(): void {
-	if ( get_option( 'wp_seo_mcp_db_version' ) !== WP_SEO_MCP_DB_VERSION ) {
-		activate_plugin();
+	if ( get_option( 'wp_seo_mcp_db_version' ) === WP_SEO_MCP_DB_VERSION ) {
+		return;
+	}
+
+	$lock_key   = '_wp_seo_mcp_lock_db_upgrade';
+	$lock_token = Security\Atomic_Lock::acquire( $lock_key, 30, 0 );
+	if ( null === $lock_token ) {
+		return;
+	}
+
+	try {
+		Security\Atomic_Lock::flush_option_cache( 'wp_seo_mcp_db_version' );
+		if ( get_option( 'wp_seo_mcp_db_version' ) !== WP_SEO_MCP_DB_VERSION ) {
+			activate_plugin();
+		}
+	} finally {
+		Security\Atomic_Lock::release( $lock_key, $lock_token );
 	}
 }
 
-// بارگذاری کلاس‌های سبک مورد نیاز فرانت‌اند (تشخیص آداپتور، نرمال‌سازی مسیر، اسکیما و llms.txt).
+// بارگذاری کلاس‌های سبک مورد نیاز فرانت‌اند (قفل اتمیک، تشخیص آداپتور، نرمال‌سازی مسیر، اسکیما و llms.txt).
+require_once WP_SEO_MCP_DIR . 'includes/security/class-atomic-lock.php';
 require_once WP_SEO_MCP_DIR . 'includes/helpers/class-path-normalizer.php';
 require_once WP_SEO_MCP_DIR . 'includes/adapters/interface-seo-adapter.php';
 require_once WP_SEO_MCP_DIR . 'includes/adapters/class-yoast-adapter.php';
@@ -426,10 +442,10 @@ function boot_mcp_runtime( bool $force_fresh = false ): array {
 	add_filter(
 		'wp_seo_mcp_fleet_health_snapshot',
 		static function ( array $snapshot, string $connector = '' ) use ( $report_generator ): array {
-			if ( ! empty( $snapshot ) ) {
+			if ( ! empty( $snapshot['site_id'] ) || ! empty( $snapshot['plugin_version'] ) ) {
 				return $snapshot;
 			}
-			$days = isset( $snapshot['lookback_days'] ) ? (int) $snapshot['lookback_days'] : 28;
+			$days = isset( $snapshot['lookback_days'] ) ? max( 1, min( 180, (int) $snapshot['lookback_days'] ) ) : 28;
 			$snap = $report_generator->build_health_snapshot( $days );
 			if ( '' !== $connector ) {
 				$snap['connector'] = sanitize_key( $connector );
@@ -609,7 +625,17 @@ function bootstrap(): void {
 		}
 	);
 
-	// ثبت تنبل Abilities فقط هنگام مقداردهی WP Abilities API.
+	// ثبت تنبل دسته‌بندی و Abilities فقط هنگام مقداردهی WP Abilities API.
+	add_action(
+		'wp_abilities_api_categories_init',
+		static function (): void {
+			if ( ! function_exists( 'wp_register_ability_category' ) ) {
+				return;
+			}
+			require_once WP_SEO_MCP_DIR . 'includes/mcp/class-abilities-bridge.php';
+			MCP\Abilities_Bridge::register_category_definition();
+		}
+	);
 	add_action(
 		'wp_abilities_api_init',
 		static function (): void {
