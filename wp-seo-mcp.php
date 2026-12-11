@@ -2,10 +2,10 @@
 /**
  * Plugin Name: WP SEO MCP
  * Description: Standalone Model Context Protocol (MCP) server for AI-assisted WordPress SEO auditing and safe metadata management.
- * Version:     3.3.0
+ * Version:     3.5.0
  * Author:      Custom Developer
  * Requires at least: 6.0
- * Requires PHP: 7.4
+ * Requires PHP: 8.3
  * License:     GPL-2.0-or-later
  * Text Domain: wp-seo-mcp
  */
@@ -18,11 +18,14 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'WP_SEO_MCP_VERSION', '3.3.0' );
+define( 'WP_SEO_MCP_VERSION', '3.5.0' );
+define( 'WP_SEO_MCP_MIN_PHP', '8.3.0' );
 define( 'WP_SEO_MCP_DB_VERSION', '2.3.0' );
 define( 'WP_SEO_MCP_FILE', __FILE__ );
 define( 'WP_SEO_MCP_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WP_SEO_MCP_OPTION_KEY', 'wp_seo_mcp_settings' );
+define( 'WP_SEO_MCP_RETENTION_CRON_HOOK', 'wp_seo_mcp_daily_retention' );
+define( 'WP_SEO_MCP_MULTISITE_POLICY', 'per_site_only' );
 
 /**
  * تنظیمات پیش‌فرض افزونه (حالت امن Read-Only و غیرفعال در شروع).
@@ -66,9 +69,107 @@ function get_settings(): array {
 }
 
 /**
+ * بررسی سازگاری نسخه PHP با حداقل نسخه رسمی افزونه (PHP 8.3+).
+ */
+function is_php_version_supported( ?string $php_version = null ): bool {
+	if ( null !== $php_version ) {
+		return version_compare( $php_version, WP_SEO_MCP_MIN_PHP, '>=' );
+	}
+	if ( defined( 'WP_SEO_MCP_TEST_MODE' ) && WP_SEO_MCP_TEST_MODE ) {
+		if ( isset( $GLOBALS['wp_test_php_version'] ) && is_string( $GLOBALS['wp_test_php_version'] ) && '' !== $GLOBALS['wp_test_php_version'] ) {
+			return version_compare( $GLOBALS['wp_test_php_version'], WP_SEO_MCP_MIN_PHP, '>=' );
+		}
+		return true;
+	}
+	return version_compare( PHP_VERSION, WP_SEO_MCP_MIN_PHP, '>=' );
+}
+
+/**
+ * نمایش هشدار مدیریتی هنگام اجرای افزونه روی نسخه PHP پایین‌تر از 8.3.
+ */
+function render_php_version_notice(): void {
+	if ( function_exists( 'current_user_can' ) && ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	$active_php = ( defined( 'WP_SEO_MCP_TEST_MODE' ) && WP_SEO_MCP_TEST_MODE && isset( $GLOBALS['wp_test_php_version'] ) && is_string( $GLOBALS['wp_test_php_version'] ) && '' !== $GLOBALS['wp_test_php_version'] )
+		? $GLOBALS['wp_test_php_version']
+		: PHP_VERSION;
+	printf(
+		'<div class="notice notice-error"><p><strong>WP SEO MCP</strong> requires PHP <strong>%s</strong> or higher. Your server is running PHP <strong>%s</strong>. The plugin has paused initialization to prevent runtime errors.</p></div>',
+		esc_html( WP_SEO_MCP_MIN_PHP ),
+		esc_html( $active_php )
+	);
+}
+
+/**
+ * بررسی اینکه آیا افزونه در حالت Multisite به‌صورت Network-Wide فعال شده است یا خیر.
+ * سیاست رسمی WP SEO MCP: فعال‌سازی فقط به‌صورت مجزا برای هر سایت (per_site_only) مجاز است.
+ */
+function is_plugin_network_activated(): bool {
+	if ( ! function_exists( 'is_multisite' ) || ! is_multisite() ) {
+		return false;
+	}
+
+	$basename = function_exists( 'plugin_basename' ) ? plugin_basename( WP_SEO_MCP_FILE ) : 'wp-seo-mcp/wp-seo-mcp.php';
+
+	if ( function_exists( 'is_plugin_active_for_network' ) ) {
+		return (bool) is_plugin_active_for_network( $basename );
+	}
+
+	if ( function_exists( 'get_site_option' ) ) {
+		$network_plugins = get_site_option( 'active_sitewide_plugins', [] );
+		return is_array( $network_plugins ) && isset( $network_plugins[ $basename ] );
+	}
+
+	return false;
+}
+
+/**
+ * نمایش هشدار مدیریتی هنگام فعال‌سازی اشتباه Network-Wide در WordPress Multisite.
+ */
+function render_multisite_policy_notice(): void {
+	if ( function_exists( 'current_user_can' ) && ! current_user_can( 'manage_network_plugins' ) && ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	echo '<div class="notice notice-error"><p><strong>WP SEO MCP</strong> does not support Network Activation on WordPress Multisite. Please deactivate it in Network Admin and activate it individually on each site to preserve per-site OAuth, GSC, and database table isolation.</p></div>';
+}
+
+/**
  * هوک فعال‌سازی: ایجاد جدول لاگ/Rollback و ذخیره تنظیمات اولیه.
  */
-function activate_plugin(): void {
+function activate_plugin( bool $network_wide = false ): void {
+	if ( ! is_php_version_supported() ) {
+		if ( function_exists( 'deactivate_plugins' ) && function_exists( 'plugin_basename' ) ) {
+			deactivate_plugins( plugin_basename( __FILE__ ) );
+		}
+		if ( function_exists( 'wp_die' ) && ( ! defined( 'WP_SEO_MCP_TEST_MODE' ) || ! WP_SEO_MCP_TEST_MODE ) ) {
+			wp_die(
+				sprintf(
+					'WP SEO MCP requires PHP %s or higher (detected: %s).',
+					esc_html( WP_SEO_MCP_MIN_PHP ),
+					esc_html( PHP_VERSION )
+				),
+				'Plugin Activation Error',
+				[ 'back_link' => true ]
+			);
+		}
+		return;
+	}
+
+	if ( $network_wide && function_exists( 'is_multisite' ) && is_multisite() ) {
+		if ( function_exists( 'deactivate_plugins' ) && function_exists( 'plugin_basename' ) ) {
+			deactivate_plugins( plugin_basename( __FILE__ ), true, true );
+		}
+		if ( function_exists( 'wp_die' ) && ( ! defined( 'WP_SEO_MCP_TEST_MODE' ) || ! WP_SEO_MCP_TEST_MODE ) ) {
+			wp_die(
+				'WP SEO MCP must be activated per-site rather than Network Activated on WordPress Multisite to preserve tenant isolation for OAuth credentials, GSC service accounts, and per-site SEO tables.',
+				'Network Activation Not Supported',
+				[ 'back_link' => true ]
+			);
+		}
+		return;
+	}
+
 	global $wpdb;
 
 	$table_name      = $wpdb->prefix . 'seo_mcp_logs';
@@ -244,19 +345,128 @@ function activate_plugin(): void {
 	} else {
 		add_action( 'init', $flush_oauth_rewrites, 99 );
 	}
+
+	schedule_retention_cron();
 }
 register_activation_hook( __FILE__, __NAMESPACE__ . '\\activate_plugin' );
 
 /**
- * ارتقای خودکار ساختار دیتابیس هنگام به‌روزرسانی افزونه.
+ * زمان‌بندی کرون روزانه سبک برای هرس خودکار داده‌های قدیمی.
  */
-function maybe_upgrade_db(): void {
-	if ( get_option( 'wp_seo_mcp_db_version' ) !== WP_SEO_MCP_DB_VERSION ) {
-		activate_plugin();
+function schedule_retention_cron(): void {
+	if ( function_exists( 'wp_next_scheduled' ) && function_exists( 'wp_schedule_event' ) ) {
+		if ( ! wp_next_scheduled( WP_SEO_MCP_RETENTION_CRON_HOOK ) ) {
+			wp_schedule_event( time() + 3600, 'daily', WP_SEO_MCP_RETENTION_CRON_HOOK );
+		}
 	}
 }
 
-// بارگذاری کلاس‌های سبک مورد نیاز فرانت‌اند (تشخیص آداپتور، نرمال‌سازی مسیر، اسکیما و llms.txt).
+/**
+ * هوک غیرفعال‌سازی: پاکسازی تمام کرون‌های زمان‌بندی‌شده افزونه (تک‌سایته یا روی تمام زیرسایت‌ها).
+ */
+function deactivate_plugin( bool $network_wide = false ): void {
+	$clear_hooks = static function (): void {
+		if ( function_exists( 'wp_clear_scheduled_hook' ) ) {
+			wp_clear_scheduled_hook( WP_SEO_MCP_RETENTION_CRON_HOOK );
+			wp_clear_scheduled_hook( 'wp_seo_mcp_process_webhook_outbox' );
+		}
+	};
+
+	if (
+		$network_wide
+		&& function_exists( 'is_multisite' ) && is_multisite()
+		&& function_exists( 'get_sites' )
+		&& function_exists( 'switch_to_blog' )
+		&& function_exists( 'restore_current_blog' )
+	) {
+		$site_ids = get_sites( [ 'fields' => 'ids', 'number' => 0 ] );
+		if ( is_array( $site_ids ) ) {
+			foreach ( $site_ids as $blog_id ) {
+				switch_to_blog( (int) $blog_id );
+				try {
+					$clear_hooks();
+				} finally {
+					restore_current_blog();
+				}
+			}
+			return;
+		}
+	}
+
+	$clear_hooks();
+}
+if ( function_exists( 'register_deactivation_hook' ) ) {
+	register_deactivation_hook( __FILE__, __NAMESPACE__ . '\\deactivate_plugin' );
+}
+
+/**
+ * اجرای روزانه هرس خودکار لاگ‌ها، GSC، توکن‌های منقضی OAuth، بازدید ربات‌های AI و Jobهای قدیمی.
+ *
+ * @return array<string, int|bool>
+ */
+function run_daily_retention(): array {
+	$lock_key   = '_wp_seo_mcp_lock_daily_retention';
+	$lock_token = Security\Atomic_Lock::acquire( $lock_key, 60, 0 );
+	if ( null === $lock_token ) {
+		return [ 'skipped_locked' => true ];
+	}
+
+	try {
+		load_mcp_dependencies();
+
+		$settings = get_settings();
+		$log_days = max( 1, min( 365, (int) ( $settings['log_retention_days'] ?? 90 ) ) );
+		$adapter  = Adapters\Native_Adapter::detect_active_adapter();
+		$auth     = new Security\Auth();
+		$guard    = new Security\Guard( $auth );
+		$logger   = new Security\Audit_Logger( $adapter, $auth );
+
+		$pruned_logs   = $logger->prune_old_logs( $log_days );
+		$pruned_gsc    = ( new Integrations\GSC_Store() )->prune_old_metrics( 180 );
+		$oauth_pruned  = Security\OAuth_Server::prune_expired_tokens();
+		$pruned_bots   = ( new Integrations\AI_Bot_Telemetry() )->purge_old_hits( 90 );
+		$pruned_jobs   = ( new Integrations\Bulk_Job_Runner( $guard, $adapter, $logger, $auth ) )->prune_old_jobs( 30 );
+
+		return [
+			'skipped_locked'       => false,
+			'pruned_logs'          => $pruned_logs,
+			'pruned_gsc'           => $pruned_gsc,
+			'pruned_oauth_access'  => (int) ( $oauth_pruned['pruned_access'] ?? 0 ),
+			'pruned_oauth_refresh' => (int) ( $oauth_pruned['pruned_refresh'] ?? 0 ),
+			'pruned_bot_hits'      => $pruned_bots,
+			'pruned_jobs'          => $pruned_jobs,
+		];
+	} finally {
+		Security\Atomic_Lock::release( $lock_key, $lock_token );
+	}
+}
+
+/**
+ * ارتقای خودکار ساختار دیتابیس هنگام به‌روزرسانی افزونه با قفل اتمیک مالک‌محور (جلوگیری از اجرای هم‌زمان dbDelta).
+ */
+function maybe_upgrade_db(): void {
+	if ( get_option( 'wp_seo_mcp_db_version' ) === WP_SEO_MCP_DB_VERSION ) {
+		return;
+	}
+
+	$lock_key   = '_wp_seo_mcp_lock_db_upgrade';
+	$lock_token = Security\Atomic_Lock::acquire( $lock_key, 30, 0 );
+	if ( null === $lock_token ) {
+		return;
+	}
+
+	try {
+		Security\Atomic_Lock::flush_option_cache( 'wp_seo_mcp_db_version' );
+		if ( get_option( 'wp_seo_mcp_db_version' ) !== WP_SEO_MCP_DB_VERSION ) {
+			activate_plugin();
+		}
+	} finally {
+		Security\Atomic_Lock::release( $lock_key, $lock_token );
+	}
+}
+
+// بارگذاری کلاس‌های سبک مورد نیاز فرانت‌اند (قفل اتمیک، تشخیص آداپتور، نرمال‌سازی مسیر، اسکیما و llms.txt).
+require_once WP_SEO_MCP_DIR . 'includes/security/class-atomic-lock.php';
 require_once WP_SEO_MCP_DIR . 'includes/helpers/class-path-normalizer.php';
 require_once WP_SEO_MCP_DIR . 'includes/adapters/interface-seo-adapter.php';
 require_once WP_SEO_MCP_DIR . 'includes/adapters/class-yoast-adapter.php';
@@ -426,10 +636,10 @@ function boot_mcp_runtime( bool $force_fresh = false ): array {
 	add_filter(
 		'wp_seo_mcp_fleet_health_snapshot',
 		static function ( array $snapshot, string $connector = '' ) use ( $report_generator ): array {
-			if ( ! empty( $snapshot ) ) {
+			if ( ! empty( $snapshot['site_id'] ) || ! empty( $snapshot['plugin_version'] ) ) {
 				return $snapshot;
 			}
-			$days = isset( $snapshot['lookback_days'] ) ? (int) $snapshot['lookback_days'] : 28;
+			$days = isset( $snapshot['lookback_days'] ) ? max( 1, min( 180, (int) $snapshot['lookback_days'] ) ) : 28;
 			$snap = $report_generator->build_health_snapshot( $days );
 			if ( '' !== $connector ) {
 				$snap['connector'] = sanitize_key( $connector );
@@ -536,9 +746,92 @@ function boot_mcp_runtime( bool $force_fresh = false ): array {
 }
 
 /**
+ * ثبت سبک هوک‌های Discovery استاندارد OAuth 2.1 (/.well-known/oauth-*).
+ * کلاس سنگین OAuth_Server (~68KB) تنها زمانی بارگذاری می‌شود که درخواست واقعاً به مسیر /.well-known/oauth-* برسد.
+ */
+function register_lazy_oauth_well_known_hooks(): void {
+	add_action(
+		'init',
+		static function (): void {
+			if ( function_exists( 'add_rewrite_rule' ) ) {
+				add_rewrite_rule(
+					'^\.well-known/oauth-protected-resource/wp-json/seo-mcp/v1/mcp/?$',
+					'index.php?wp_seo_mcp_well_known=oauth-protected-resource',
+					'top'
+				);
+				add_rewrite_rule(
+					'^\.well-known/oauth-authorization-server/wp-json/seo-mcp/v1/oauth/?$',
+					'index.php?wp_seo_mcp_well_known=oauth-authorization-server',
+					'top'
+				);
+				add_rewrite_rule(
+					'^\.well-known/oauth-protected-resource/?$',
+					'index.php?wp_seo_mcp_well_known=oauth-protected-resource',
+					'top'
+				);
+				add_rewrite_rule(
+					'^\.well-known/oauth-authorization-server/?$',
+					'index.php?wp_seo_mcp_well_known=oauth-authorization-server',
+					'top'
+				);
+			}
+		}
+	);
+
+	add_filter(
+		'query_vars',
+		static function ( array $vars ): array {
+			$vars[] = 'wp_seo_mcp_well_known';
+			return $vars;
+		}
+	);
+
+	add_action(
+		'parse_request',
+		static function ( $wp ): void {
+			$is_well_known = is_object( $wp ) && ! empty( $wp->query_vars['wp_seo_mcp_well_known'] );
+			if ( ! $is_well_known && ! empty( $_SERVER['REQUEST_URI'] ) ) {
+				$path = (string) wp_parse_url( (string) wp_unslash( $_SERVER['REQUEST_URI'] ), PHP_URL_PATH );
+				$path = rtrim( '/' . ltrim( $path, '/' ), '/' );
+				$is_well_known = in_array(
+					$path,
+					[
+						'/.well-known/oauth-protected-resource/wp-json/seo-mcp/v1/mcp',
+						'/.well-known/oauth-protected-resource',
+						'/.well-known/oauth-authorization-server/wp-json/seo-mcp/v1/oauth',
+						'/.well-known/oauth-authorization-server',
+					],
+					true
+				);
+			}
+
+			if ( ! $is_well_known ) {
+				return;
+			}
+
+			require_once WP_SEO_MCP_DIR . 'includes/security/class-auth.php';
+			require_once WP_SEO_MCP_DIR . 'includes/security/class-oauth-server.php';
+			( new Security\OAuth_Server() )->maybe_serve_well_known( $wp );
+		},
+		1
+	);
+}
+
+/**
  * راه‌اندازی سبک افزونه روی plugins_loaded با اولویت 20 برای به حداقل رساندن سربار فرانت‌اند.
  */
 function bootstrap(): void {
+	if ( ! is_php_version_supported() ) {
+		add_action( 'admin_notices', __NAMESPACE__ . '\\render_php_version_notice' );
+		return;
+	}
+
+	if ( is_plugin_network_activated() ) {
+		add_action( 'network_admin_notices', __NAMESPACE__ . '\\render_multisite_policy_notice' );
+		add_action( 'admin_notices', __NAMESPACE__ . '\\render_multisite_policy_notice' );
+		return;
+	}
+
 	maybe_upgrade_db();
 
 	$adapter = Adapters\Native_Adapter::detect_active_adapter();
@@ -593,10 +886,18 @@ function bootstrap(): void {
 		1
 	);
 
-	// ثبت مسیرهای Discovery استاندارد OAuth 2.1 (/.well-known/oauth-*).
-	require_once WP_SEO_MCP_DIR . 'includes/security/class-auth.php';
-	require_once WP_SEO_MCP_DIR . 'includes/security/class-oauth-server.php';
-	( new Security\OAuth_Server() )->register_well_known_hooks();
+	// ثبت تنبل مسیرهای Discovery استاندارد OAuth 2.1 (/.well-known/oauth-*) بدون بارگذاری OAuth_Server در فرانت‌اند عادی.
+	register_lazy_oauth_well_known_hooks();
+
+	// پردازشگر تنبل صف ناهمگام وب‌هوک‌ها (WP-Cron و Cron خارجی).
+	add_action(
+		'wp_seo_mcp_process_webhook_outbox',
+		static function (): void {
+			require_once WP_SEO_MCP_DIR . 'includes/security/class-secret-vault.php';
+			require_once WP_SEO_MCP_DIR . 'includes/integrations/class-webhook-dispatcher.php';
+			( new Integrations\Webhook_Dispatcher() )->process_outbox( 10, 6.0 );
+		}
+	);
 
 	// ثبت تنبل مسیرهای REST API فقط هنگام مقداردهی REST.
 	add_action(
@@ -609,7 +910,17 @@ function bootstrap(): void {
 		}
 	);
 
-	// ثبت تنبل Abilities فقط هنگام مقداردهی WP Abilities API.
+	// ثبت تنبل دسته‌بندی و Abilities فقط هنگام مقداردهی WP Abilities API.
+	add_action(
+		'wp_abilities_api_categories_init',
+		static function (): void {
+			if ( ! function_exists( 'wp_register_ability_category' ) ) {
+				return;
+			}
+			require_once WP_SEO_MCP_DIR . 'includes/mcp/class-abilities-bridge.php';
+			MCP\Abilities_Bridge::register_category_definition();
+		}
+	);
 	add_action(
 		'wp_abilities_api_init',
 		static function (): void {
@@ -621,7 +932,11 @@ function bootstrap(): void {
 		}
 	);
 
+	// ثبت کرون روزانه هرس خودکار داده‌های قدیمی (فقط هنگام اجرا یا ادمین، صفر سربار فرانت‌اند).
+	add_action( WP_SEO_MCP_RETENTION_CRON_HOOK, __NAMESPACE__ . '\\run_daily_retention' );
+
 	if ( is_admin() ) {
+		schedule_retention_cron();
 		require_once WP_SEO_MCP_DIR . 'admin/class-settings-page.php';
 		( new Admin\Settings_Page( null, null, null, static fn(): array => boot_mcp_runtime() ) )->register();
 	}

@@ -1,6 +1,6 @@
 # WP SEO MCP - MCP Protocol, OAuth & Security Layer
 
-> Auto-generated on 2026-12-11 09:28:54 UTC (9 files).
+> Auto-generated on 2026-12-11 16:50:29 UTC (10 files).
 
 ## `includes/mcp/class-abilities-bridge.php` [SKELETON]
 
@@ -10,6 +10,7 @@ class Abilities_Bridge {
     public const CATEGORY_SLUG = 'wp-seo-mcp';
     public function __construct(Tool_Registry $registry);
     public function register(): void;
+    public static function register_category_definition(): void;
     public function register_category(): void;
     public function register_abilities(): void;
 }
@@ -35,6 +36,10 @@ class Finding_Formatter {
 namespace WP_SEO_MCP\MCP;
 class JsonRpc_Handler {
     public function __construct(Tool_Registry $registry, ?Auth $auth = null, ?MCP_Resources $resources = null);
+    /** Configure session context for the current request (hybrid Stateful + Stateless support). */
+    public function set_session_context(string $session_id, ?array $session_state): void;
+    public function get_active_session(): ?array;
+    public function get_negotiated_capabilities_snapshot(): array;
     public static function get_supported_protocol_versions(): array;
     /** JSON-RPC protocol-level batching was removed in MCP 2025-06-18. */
     public static function is_batch_allowed_for_version(?string $protocol_version): bool;
@@ -73,6 +78,28 @@ class Rest_Controller {
     public function handle_post(WP_REST_Request $request): WP_REST_Response;
     public function handle_get(): WP_REST_Response;
     public function handle_delete(WP_REST_Request $request): WP_REST_Response;
+}
+```
+
+---
+
+## `includes/security/class-atomic-lock.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Security;
+/** Shared owner-verified atomic lock backed strictly by MySQL {$wpdb->options}. */
+class Atomic_Lock {
+    public const LOCK_TTL_SECONDS = 10;
+    /** Acquire an owner-identified atomic lock in {$wpdb->options}. */
+    public static function acquire(string $lock_key, int $ttl_sec = self::LOCK_TTL_SECONDS, int $max_wait_ms = 1500): ?string;
+    /** Atomically release a lock ONLY if the stored option_value still matches the caller's exact lock_value. */
+    public static function release(string $lock_key, string $lock_value): bool;
+    /** Verify that the caller still owns an unexpired lock in {$wpdb->options}. */
+    public static function assert_held(string $lock_key, string $lock_value): bool;
+    /** Execute a write callback inside a database transaction fenced by owner-verified lock check. */
+    public static function commit_under_lock(string $lock_key, string $lock_value, callable $writer): bool;
+    public static function flush_option_cache(string $option_key): void;
+    public static function flush_transient_cache(string $transient_key): void;
 }
 ```
 
@@ -166,11 +193,18 @@ class OAuth_Server {
     public const ACCESS_TOKENS_OPTION_KEY = 'wp_seo_mcp_oauth_tokens';
     public const REFRESH_TOKENS_OPTION_KEY = 'wp_seo_mcp_oauth_refresh_tokens';
     public const CODE_TRANSIENT_PREFIX = 'wp_seo_mcp_oauth_code_';
+    public const AUTH_REQ_TRANSIENT_PREFIX = 'wp_seo_mcp_oauth_req_';
     public const ACCESS_TOKEN_TTL = 3600;
     public const REFRESH_TOKEN_TTL = 2592000;
     public const REFRESH_GRACE_SECONDS = 60;
     public const AUTH_CODE_TTL = 300;
+    public const AUTH_REQ_TTL = 600;
     public const MAX_CLIENTS = 100;
+    public const DCR_RATE_LIMIT_MAX = 10;
+    public const DCR_RATE_LIMIT_WINDOW = 900;
+    public const DCR_RATE_OPTION_PREFIX = '_wp_seo_mcp_dcr_rl_';
+    public const LOCK_OPTION_PREFIX = '_wp_seo_mcp_oa_lock_';
+    public const LOCK_TTL_SECONDS = 10;
     public function register_well_known_hooks(): void;
     public function register_rewrite_rules(): void;
     public function register_query_vars(array $vars): array;
@@ -184,6 +218,14 @@ class OAuth_Server {
     public function handle_authorize(WP_REST_Request $request): WP_REST_Response;
     public function handle_token(WP_REST_Request $request): WP_REST_Response;
     public static function validate_access_token(string $token): ?array;
+    /** Resolve client IP without trusting X-Forwarded-For unless REMOTE_ADDR belongs to explicitly */
+    public function resolve_client_ip(): string;
+    public static function acquire_atomic_lock(string $lock_key, int $ttl_sec = self::LOCK_TTL_SECONDS, int $max_wait_ms = 1500): ?string;
+    public static function release_atomic_lock(string $lock_key, string $lock_value): bool;
+    public static function assert_atomic_lock_held(string $lock_key, string $lock_value): bool;
+    public static function commit_under_verified_lock(string $lock_key, string $lock_value, callable $writer): bool;
+    /** Revoke all stored OAuth access and refresh tokens bound to a specific WordPress user */
+    public static function revoke_tokens_for_user(int $user_id, string $client_id = ''): int;
     /** دریافت فهرست کلاینت‌های ثبت‌شده (DCR) به‌همراه شمارنده توکن‌های فعال (بدون... */
     public static function list_clients(): array;
     /** لغو دسترسی کامل یک کلاینت OAuth و حذف تمام Access/Refresh Tokenهای مرتبط با آن. */

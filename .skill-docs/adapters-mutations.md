@@ -1,6 +1,6 @@
 # WP SEO MCP - SEO/Redirect Adapters & Mutation Handlers
 
-> Auto-generated on 2026-12-11 09:28:54 UTC (16 files).
+> Auto-generated on 2026-12-11 16:50:29 UTC (16 files).
 
 ## `includes/adapters/class-aioseo-adapter.php` [SKELETON]
 
@@ -191,6 +191,10 @@ class Yoast_Adapter implements SEO_Adapter_Interface {
     public function get_post_schemas(int $post_id): array;
     public function get_post_schema_keys(int $post_id): array;
     public function register_frontend_hooks(): void;
+    /** همگام‌سازی Indexable پست در Yoast SEO v14+ از طریق سرویس‌های رسمی YoastSEO() (بدون نوشتن م�... */
+    public function sync_post_indexable(int $post_id): bool;
+    /** همگام‌سازی Indexable ترم تاکسونومی در Yoast SEO v14+ از طریق سرویس‌های رسمی YoastSEO(). */
+    public function sync_term_indexable(int $term_id, string $taxonomy = ''): bool;
 }
 ```
 

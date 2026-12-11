@@ -85,6 +85,16 @@ require_once __DIR__ . '/test-wave16a-incident-triage.php';
 require_once __DIR__ . '/test-wave16b-impact-baseline-v320.php';
 require_once __DIR__ . '/test-wave17a-woo-revenue-intelligence.php';
 require_once __DIR__ . '/test-wave17b-mainwp-bridge-v330.php';
+require_once __DIR__ . '/test-batch1-oauth-hardening.php';
+require_once __DIR__ . '/test-mission2-mutation-reliability.php';
+require_once __DIR__ . '/test-mission3-bridges-and-portal.php';
+require_once __DIR__ . '/test-mission4-php83-release-v331.php';
+require_once __DIR__ . '/test-mission5-mcp-session-hybrid.php';
+require_once __DIR__ . '/test-mission6-webhook-outbox-ssrf.php';
+require_once __DIR__ . '/test-mission7-retention-cron-telemetry.php';
+require_once __DIR__ . '/test-mission8-yoast-sync-and-redirects.php';
+require_once __DIR__ . '/test-mission9-shared-hosting-budgets.php';
+require_once __DIR__ . '/test-mission10-multisite-policy.php';
 
 $suites = [
 	'Security & Auth'       => 'run_security_auth_tests',
@@ -134,6 +144,16 @@ $suites = [
 	'Wave 16B Impact/Base v3.2' => 'run_wave16b_impact_baseline_v320_tests',
 	'Wave 17A Woo Revenue/GSC'  => 'run_wave17a_woo_revenue_intelligence_tests',
 	'Wave 17B MainWP Bridge v3.3'=> 'run_wave17b_mainwp_bridge_v330_tests',
+	'Batch 1 OAuth Hardening'   => 'run_batch1_oauth_hardening_tests',
+	'Mission 2 Mutation Bus'    => 'run_mission2_mutation_reliability_tests',
+	'Mission 3 Bridges & Portal'=> 'run_mission3_bridges_and_portal_tests',
+	'Mission 4 PHP 8.3 & v3.3.1'=> 'run_mission4_php83_release_v331_tests',
+	'Mission 5 MCP Session'     => 'run_mission5_mcp_session_hybrid_tests',
+	'Mission 6 Webhook & SSRF'  => 'run_mission6_webhook_outbox_ssrf_tests',
+	'Mission 7 Retention & SQL' => 'run_mission7_retention_cron_telemetry_tests',
+	'Mission 8 Yoast Sync/Redir'=> 'run_mission8_yoast_sync_and_redirects_tests',
+	'Mission 9 Shared Budgets'  => 'run_mission9_shared_hosting_budgets_tests',
+	'Mission 10 Multisite'      => 'run_mission10_multisite_policy_tests',
 ];
 
 foreach ( $suites as $label => $fn ) {

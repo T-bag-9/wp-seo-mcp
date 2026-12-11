@@ -29,7 +29,7 @@ class Abilities_Bridge {
 		add_action( 'wp_abilities_api_init', [ $this, 'register_abilities' ] );
 	}
 
-	public function register_category(): void {
+	public static function register_category_definition(): void {
 		if ( ! function_exists( 'wp_register_ability_category' ) ) {
 			return;
 		}
@@ -41,6 +41,10 @@ class Abilities_Bridge {
 				'description' => 'AI-assisted technical SEO auditing, safe metadata/page-builder mutations, Search Console analytics, and AEO governance.',
 			]
 		);
+	}
+
+	public function register_category(): void {
+		self::register_category_definition();
 	}
 
 	public function register_abilities(): void {

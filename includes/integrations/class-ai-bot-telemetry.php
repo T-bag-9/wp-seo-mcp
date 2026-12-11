@@ -162,7 +162,7 @@ class AI_Bot_Telemetry {
 	}
 
 	/**
-	 * گزارش خلاصه تله‌متری ربات‌ها و ارجاعات AI در بازه زمانی مشخص.
+	 * گزارش خلاصه تله‌متری ربات‌ها و ارجاعات AI در بازه زمانی مشخص (تجمیع مستقیم در SQL بدون سقف ۵۰۰ ردیف).
 	 *
 	 * @return array<string, mixed>
 	 */
@@ -175,41 +175,39 @@ class AI_Bot_Telemetry {
 		global $wpdb;
 		$table = $wpdb->prefix . 'seo_mcp_bot_hits';
 
+		// ۱. تجمیع دقیق کل بازدیدها بر اساس خانواده ربات و نوع بازدید در SQL (بدون برش ۵۰۰ ردیفی).
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$rows = $wpdb->get_results(
+		$family_rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT hit_date, post_id, bot_family, hit_type, hits FROM {$table} WHERE hit_date >= %s ORDER BY hit_date DESC LIMIT %d",
-				$since,
-				500
+				"SELECT bot_family, hit_type, SUM(hits) AS total_hits FROM {$table} WHERE hit_date >= %s GROUP BY bot_family, hit_type ORDER BY total_hits DESC",
+				$since
 			),
 			ARRAY_A
 		);
 
-		$total_hits       = 0;
-		$crawler_hits     = 0;
-		$referral_hits    = 0;
-		$by_family        = [];
-		$by_category      = [
+		$total_hits    = 0;
+		$crawler_hits  = 0;
+		$referral_hits = 0;
+		$families_list = [];
+		$by_category   = [
 			'training'   => 0,
 			'ai_search'  => 0,
 			'user_fetch' => 0,
 			'referral'   => 0,
 			'other'      => 0,
 		];
-		$by_post          = [];
 
-		if ( is_array( $rows ) ) {
-			foreach ( $rows as $row ) {
-				$hits   = (int) ( $row['hits'] ?? 0 );
+		if ( is_array( $family_rows ) ) {
+			foreach ( $family_rows as $row ) {
+				$hits   = (int) ( $row['total_hits'] ?? $row['hits'] ?? 0 );
 				$family = (string) ( $row['bot_family'] ?? 'unknown' );
 				$type   = (string) ( $row['hit_type'] ?? 'crawler' );
-				$pid    = (int) ( $row['post_id'] ?? 0 );
 
 				$total_hits += $hits;
 				if ( 'referral' === $type ) {
-					$referral_hits            += $hits;
-					$by_category['referral']  += $hits;
-					$cat                       = 'referral';
+					$referral_hits           += $hits;
+					$by_category['referral'] += $hits;
+					$cat                      = 'referral';
 				} else {
 					$crawler_hits += $hits;
 					$cat           = class_exists( AI_Crawler_Governance::class )
@@ -221,42 +219,42 @@ class AI_Bot_Telemetry {
 					$by_category[ $cat ] += $hits;
 				}
 
-				$fkey = $family . '|' . $type;
-				if ( ! isset( $by_family[ $fkey ] ) ) {
-					$by_family[ $fkey ] = [
-						'bot_family'       => $family,
-						'hit_type'         => $type,
-						'crawler_category' => $cat,
-						'hits'             => 0,
-					];
-				}
-				$by_family[ $fkey ]['hits'] += $hits;
-
-				if ( $pid > 0 ) {
-					if ( ! isset( $by_post[ $pid ] ) ) {
-						$by_post[ $pid ] = [
-							'post_id'       => $pid,
-							'url'           => (string) get_permalink( $pid ),
-							'total_hits'    => 0,
-							'crawler_hits'  => 0,
-							'referral_hits' => 0,
-						];
-					}
-					$by_post[ $pid ]['total_hits'] += $hits;
-					if ( 'referral' === $type ) {
-						$by_post[ $pid ]['referral_hits'] += $hits;
-					} else {
-						$by_post[ $pid ]['crawler_hits'] += $hits;
-					}
-				}
+				$families_list[] = [
+					'bot_family'       => $family,
+					'hit_type'         => $type,
+					'crawler_category' => $cat,
+					'hits'             => $hits,
+				];
 			}
 		}
 
-		$families_list = array_values( $by_family );
-		usort( $families_list, static fn( array $a, array $b ): int => $b['hits'] <=> $a['hits'] );
+		// ۲. رتبه‌بندی مستقیم برترین صفحات در SQL بر اساس مجموع بازدید.
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$post_rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT post_id, SUM(hits) AS total_hits, SUM(CASE WHEN hit_type = 'referral' THEN hits ELSE 0 END) AS referral_hits, SUM(CASE WHEN hit_type != 'referral' THEN hits ELSE 0 END) AS crawler_hits FROM {$table} WHERE hit_date >= %s AND post_id > 0 GROUP BY post_id ORDER BY total_hits DESC LIMIT %d",
+				$since,
+				$limit
+			),
+			ARRAY_A
+		);
 
-		$posts_list = array_values( $by_post );
-		usort( $posts_list, static fn( array $a, array $b ): int => $b['total_hits'] <=> $a['total_hits'] );
+		$posts_list = [];
+		if ( is_array( $post_rows ) ) {
+			foreach ( $post_rows as $prow ) {
+				$pid = (int) ( $prow['post_id'] ?? 0 );
+				if ( $pid <= 0 ) {
+					continue;
+				}
+				$posts_list[] = [
+					'post_id'       => $pid,
+					'url'           => (string) get_permalink( $pid ),
+					'total_hits'    => (int) ( $prow['total_hits'] ?? 0 ),
+					'crawler_hits'  => (int) ( $prow['crawler_hits'] ?? 0 ),
+					'referral_hits' => (int) ( $prow['referral_hits'] ?? 0 ),
+				];
+			}
+		}
 
 		return [
 			'telemetry_enabled'         => ! empty( $settings['enable_ai_bot_telemetry'] ),
@@ -268,7 +266,7 @@ class AI_Bot_Telemetry {
 			'referral_hits'             => $referral_hits,
 			'by_category'               => $by_category,
 			'by_bot_family'             => array_slice( $families_list, 0, $limit ),
-			'top_posts'                 => array_slice( $posts_list, 0, $limit ),
+			'top_posts'                 => $posts_list,
 		];
 	}
 

@@ -13,9 +13,9 @@ function run_wave17b_mainwp_bridge_v330_tests(): void {
 	// =========================================================================
 	// 1. Official v3.3.0 Release Contract
 	// =========================================================================
-	test_assert_same( '3.3.0', WP_SEO_MCP_VERSION, '17B.1: WP_SEO_MCP_VERSION is officially 3.3.0' );
+	test_assert_true( version_compare( WP_SEO_MCP_VERSION, '3.3.0', '>=' ), '17B.1: WP_SEO_MCP_VERSION is >= 3.3.0' );
 	$plugin_src = (string) file_get_contents( WP_SEO_MCP_FILE );
-	test_assert_true( false !== strpos( $plugin_src, 'Version:     3.3.0' ), '17B.2: wp-seo-mcp.php header declares Version 3.3.0' );
+	test_assert_true( false !== strpos( $plugin_src, 'Version:     ' . WP_SEO_MCP_VERSION ), '17B.2: wp-seo-mcp.php header matches WP_SEO_MCP_VERSION' );
 
 	// =========================================================================
 	// 2. Fleet Bridge Metadata in Health Snapshot
@@ -64,7 +64,7 @@ function run_wave17b_mainwp_bridge_v330_tests(): void {
 
 	// 3a. Snapshot filter
 	$fleet_snap = apply_filters( 'wp_seo_mcp_fleet_health_snapshot', [], 'mainwp' );
-	test_assert_same( '3.3.0', $fleet_snap['plugin_version'] ?? '', '17B.5: wp_seo_mcp_fleet_health_snapshot returns v3.3.0 snapshot' );
+	test_assert_same( WP_SEO_MCP_VERSION, $fleet_snap['plugin_version'] ?? '', '17B.5: wp_seo_mcp_fleet_health_snapshot returns active WP_SEO_MCP_VERSION snapshot' );
 	test_assert_same( 'mainwp', $fleet_snap['connector'] ?? '', '17B.5: Tags connector=mainwp when provided' );
 	test_assert_same( 1, (int) ( $fleet_snap['queue']['pending_count'] ?? 0 ), '17B.5: Snapshot reflects 1 pending item' );
 

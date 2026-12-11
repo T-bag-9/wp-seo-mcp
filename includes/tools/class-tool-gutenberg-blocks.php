@@ -216,38 +216,32 @@ class Tool_Gutenberg_Blocks {
 			];
 		}
 
-		if ( function_exists( 'wp_save_post_revision' ) ) {
-			wp_save_post_revision( $post_id );
-		}
-
-		$applied = Gutenberg_Service::apply_block_update( $post_id, $new_payload );
-		if ( is_wp_error( $applied ) ) {
-			return $applied;
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'edit_gutenberg_blocks',
 			$post_id,
 			'gutenberg:block',
 			$old_json,
 			$new_json,
-			Audit_Logger::STATUS_APPLIED,
 			[
 				'risk_level'    => Guard::RISK_MEDIUM,
 				'snapshot_hash' => $snapshot_hash,
 			]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
 		$after = Gutenberg_Service::read_block_state( $post_id, $block_path );
 
 		return [
-			'status'     => 'applied',
-			'log_id'     => $log_id,
-			'post_id'    => $post_id,
-			'block_path' => $block_path,
-			'block_name' => $before['block_name'],
-			'before'     => $old_payload,
-			'after'      => $after,
+			'status'       => 'applied',
+			'log_id'       => $exec['log_id'],
+			'post_id'      => $post_id,
+			'block_path'   => $block_path,
+			'block_name'   => $before['block_name'],
+			'before'       => $old_payload,
+			'after'        => $after,
+			'verification' => $exec['verification'],
 		];
 	}
 
@@ -450,35 +444,29 @@ class Tool_Gutenberg_Blocks {
 			];
 		}
 
-		if ( function_exists( 'wp_save_post_revision' ) ) {
-			wp_save_post_revision( $post_id );
-		}
-
-		$applied = Gutenberg_Service::apply_alt_sync( $post_id, $new_items );
-		if ( is_wp_error( $applied ) ) {
-			return $applied;
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'edit_gutenberg_blocks',
 			$post_id,
 			'gutenberg:alt_sync',
 			$old_json,
 			$new_json,
-			Audit_Logger::STATUS_APPLIED,
 			[
 				'risk_level'    => Guard::RISK_MEDIUM,
 				'snapshot_hash' => $snapshot_hash,
 			]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
 		return [
 			'status'                   => 'applied',
-			'log_id'                   => $log_id,
+			'log_id'                   => $exec['log_id'],
 			'post_id'                  => $post_id,
 			'synced_count'             => count( $new_items ),
 			'synced'                   => $inspection['pending_sync'],
 			'missing_in_media_library' => $inspection['missing_in_media_library'],
+			'verification'             => $exec['verification'],
 		];
 	}
 }

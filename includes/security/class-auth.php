@@ -224,15 +224,11 @@ class Auth {
 
 			$oauth_user_id = (int) ( $oauth['user_id'] ?? 0 );
 			$user          = $oauth_user_id > 0 ? get_userdata( $oauth_user_id ) : false;
-			if ( ! $user ) {
-				$bound_id = (int) ( $settings['bound_user_id'] ?? 0 );
-				$user     = $bound_id > 0 ? get_userdata( $bound_id ) : false;
-			}
 
 			if ( ! $user ) {
 				return new WP_Error(
 					'mcp_invalid_user',
-					'No valid WordPress user is bound to the OAuth token.',
+					'The WordPress user bound to this OAuth token is invalid or no longer exists.',
 					[ 'status' => 403 ]
 				);
 			}

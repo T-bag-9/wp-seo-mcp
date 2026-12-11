@@ -212,6 +212,7 @@ function strip_shortcodes(string $s): string { return $s; }
 function wp_json_encode($d, int $f = 0) { return json_encode($d, $f); }
 function current_time(string $t): string { return '2026-12-07 12:00:00'; }
 
+define('WP_SEO_MCP_TEST_MODE', true);
 require_once '__PLUGIN_MAIN__';
 \WP_SEO_MCP\bootstrap();
 

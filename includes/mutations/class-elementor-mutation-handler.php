@@ -365,6 +365,9 @@ class Elementor_Mutation_Handler implements Mutation_Handler_Interface {
 				return false;
 			}
 		}
+		if ( array_key_exists( 'alt', $logged_new ) && (string) ( $live['alt'] ?? '' ) !== (string) $logged_new['alt'] ) {
+			return false;
+		}
 		return true;
 	}
 }
