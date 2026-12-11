@@ -1322,6 +1322,10 @@ class Tool_Site_Health {
 	}
 
 	private function is_safe_http_probe_url( string $url, string $site_host ): bool {
+		if ( class_exists( \WP_SEO_MCP\Integrations\Webhook_Dispatcher::class ) ) {
+			return \WP_SEO_MCP\Integrations\Webhook_Dispatcher::is_safe_public_url( $url, false, $site_host );
+		}
+
 		$parsed = wp_parse_url( trim( $url ) );
 		if ( ! is_array( $parsed ) || empty( $parsed['scheme'] ) || empty( $parsed['host'] ) ) {
 			return false;
@@ -1336,7 +1340,7 @@ class Tool_Site_Health {
 		}
 
 		$host = strtolower( trim( (string) $parsed['host'], '[]' ) );
-		if ( '' === $host || 'localhost' === $host || 0 === strpos( $host, 'localhost.' ) || '.local' === substr( $host, -6 ) || '.internal' === substr( $host, -9 ) ) {
+		if ( '' === $host || 'localhost' === $host || str_starts_with( $host, 'localhost.' ) || str_ends_with( $host, '.local' ) || str_ends_with( $host, '.internal' ) ) {
 			return false;
 		}
 
@@ -1344,62 +1348,92 @@ class Tool_Site_Health {
 			return false !== filter_var( $host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE );
 		}
 
-		if ( function_exists( 'gethostbynamel' ) && $host !== $site_host ) {
-			$resolved_ips = @gethostbynamel( $host );
-			if ( is_array( $resolved_ips ) && ! empty( $resolved_ips ) ) {
-				foreach ( $resolved_ips as $ip ) {
-					if ( false === filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
-						return false;
-					}
-				}
-			}
-		}
-
-		return true;
+		return $host === $site_host;
 	}
 
 	/**
-	 * بررسی وضعیت HTTP لینک همراه با تفکیک دقیق خطای قطعی (definite) از خطای موقت/قابل‌تلاش (transient) و مسدودیت ربات/WAF (access_restricted).
+	 * بررسی وضعیت HTTP لینک همراه با اعتبارسنجی ضد SSRF روی هر Hop ریدایرکت (تا ۲ گام)
+	 * و تفکیک دقیق خطای قطعی (definite) از خطای موقت (transient) و WAF (access_restricted).
 	 *
 	 * @return array{broken: bool, status: int, error: string, error_class: string, retryable: bool}
 	 */
 	private function probe_url_status( string $url ): array {
-		$args = [
-			'timeout'            => 5,
-			'redirection'        => 2,
-			'reject_unsafe_urls' => true,
-			'user-agent'         => 'WP-SEO-MCP/' . ( defined( 'WP_SEO_MCP_VERSION' ) ? WP_SEO_MCP_VERSION : '2.4.0' ),
-		];
+		$site_host   = strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) );
+		$current_url = $url;
+		$max_hops    = 2;
 
-		$res = function_exists( 'wp_safe_remote_head' )
-			? wp_safe_remote_head( $url, $args )
-			: wp_safe_remote_get( $url, array_merge( $args, [ 'limit_response_size' => 65536 ] ) );
+		for ( $hop = 0; $hop <= $max_hops; $hop++ ) {
+			$args = [
+				'timeout'            => 5,
+				'redirection'        => 0,
+				'reject_unsafe_urls' => true,
+				'user-agent'         => 'WP-SEO-MCP/' . ( defined( 'WP_SEO_MCP_VERSION' ) ? WP_SEO_MCP_VERSION : '2.4.0' ),
+			];
 
-		if ( is_wp_error( $res ) ) {
-			return $this->classify_probe_error( 0, $res->get_error_message() );
-		}
+			$res = function_exists( 'wp_safe_remote_head' )
+				? wp_safe_remote_head( $current_url, $args )
+				: wp_safe_remote_get( $current_url, array_merge( $args, [ 'limit_response_size' => 65536 ] ) );
 
-		$code = (int) wp_remote_retrieve_response_code( $res );
-		// Fallback به GET برای سرورها/WAFهایی که درخواست HEAD را با 400/403/405/501 رد می‌کنند.
-		if ( in_array( $code, [ 400, 403, 405, 501 ], true ) ) {
-			$res = wp_safe_remote_get( $url, array_merge( $args, [ 'limit_response_size' => 65536 ] ) );
 			if ( is_wp_error( $res ) ) {
 				return $this->classify_probe_error( 0, $res->get_error_message() );
 			}
+
 			$code = (int) wp_remote_retrieve_response_code( $res );
+			// Fallback به GET برای سرورها/WAFهایی که درخواست HEAD را با 400/403/405/501 رد می‌کنند.
+			if ( in_array( $code, [ 400, 403, 405, 501 ], true ) ) {
+				$res = wp_safe_remote_get( $current_url, array_merge( $args, [ 'limit_response_size' => 65536 ] ) );
+				if ( is_wp_error( $res ) ) {
+					return $this->classify_probe_error( 0, $res->get_error_message() );
+				}
+				$code = (int) wp_remote_retrieve_response_code( $res );
+			}
+
+			// Validate redirect Location target against SSRF before following hop.
+			if ( in_array( $code, [ 301, 302, 303, 307, 308 ], true ) ) {
+				$location = '';
+				if ( function_exists( 'wp_remote_retrieve_header' ) ) {
+					$location = trim( (string) wp_remote_retrieve_header( $res, 'location' ) );
+				} elseif ( is_array( $res ) && is_array( $res['headers'] ?? null ) ) {
+					foreach ( $res['headers'] as $hk => $hv ) {
+						if ( 'location' === strtolower( (string) $hk ) ) {
+							$location = trim( (string) $hv );
+							break;
+						}
+					}
+				}
+				if ( '' !== $location && $hop < $max_hops ) {
+					if ( str_starts_with( $location, '/' ) && ! str_starts_with( $location, '//' ) ) {
+						$p_cur    = wp_parse_url( $current_url );
+						$location = (string) ( $p_cur['scheme'] ?? 'https' ) . '://' . (string) ( $p_cur['host'] ?? '' ) . $location;
+					}
+					if ( ! $this->is_safe_http_probe_url( $location, $site_host ) ) {
+						return [
+							'broken'      => true,
+							'status'      => $code,
+							'error'       => 'Redirect target blocked by SSRF protection.',
+							'error_class' => 'ssrf_blocked',
+							'retryable'   => false,
+						];
+					}
+					$current_url = $location;
+					continue;
+				}
+			}
+
+			if ( $code > 0 && $code < 400 ) {
+				return [
+					'broken'      => false,
+					'status'      => $code,
+					'error'       => '',
+					'error_class' => 'ok',
+					'retryable'   => false,
+				];
+			}
+
+			return $this->classify_probe_error( $code, '' );
 		}
 
-		if ( $code > 0 && $code < 400 ) {
-			return [
-				'broken'      => false,
-				'status'      => $code,
-				'error'       => '',
-				'error_class' => 'ok',
-				'retryable'   => false,
-			];
-		}
-
-		return $this->classify_probe_error( $code, '' );
+		return $this->classify_probe_error( 0, 'Too many redirects.' );
 	}
 
 	/**

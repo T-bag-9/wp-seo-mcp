@@ -671,6 +671,16 @@ function bootstrap(): void {
 	require_once WP_SEO_MCP_DIR . 'includes/security/class-oauth-server.php';
 	( new Security\OAuth_Server() )->register_well_known_hooks();
 
+	// پردازشگر تنبل صف ناهمگام وب‌هوک‌ها (WP-Cron و Cron خارجی).
+	add_action(
+		'wp_seo_mcp_process_webhook_outbox',
+		static function (): void {
+			require_once WP_SEO_MCP_DIR . 'includes/security/class-secret-vault.php';
+			require_once WP_SEO_MCP_DIR . 'includes/integrations/class-webhook-dispatcher.php';
+			( new Integrations\Webhook_Dispatcher() )->process_outbox( 10, 6.0 );
+		}
+	);
+
 	// ثبت تنبل مسیرهای REST API فقط هنگام مقداردهی REST.
 	add_action(
 		'rest_api_init',
