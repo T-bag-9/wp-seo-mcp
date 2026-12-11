@@ -1526,4 +1526,30 @@ class Bulk_Job_Runner {
 
 		return $out;
 	}
+
+	/**
+	 * پاکسازی خودکار Jobهای نهایی‌شده (completed / cancelled) قدیمی‌تر از بازه نگهداری.
+	 * Jobهای فعال یا متوقف‌شده (queued, running, stepping, paused) دست‌نخورده می‌مانند.
+	 */
+	public function prune_old_jobs( int $retention_days = 30 ): int {
+		global $wpdb;
+		if ( ! isset( $wpdb ) ) {
+			return 0;
+		}
+		$retention_days = max( 1, min( 365, $retention_days ) );
+		$cutoff         = function_exists( 'wp_date' )
+			? (string) wp_date( 'Y-m-d H:i:s', time() - ( $retention_days * 86400 ) )
+			: gmdate( 'Y-m-d H:i:s', time() - ( $retention_days * 86400 ) );
+		$table          = $this->get_table_name();
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$deleted = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$table} WHERE status IN ('completed', 'cancelled') AND updated_at < %s",
+				$cutoff
+			)
+		);
+
+		return false === $deleted ? 0 : (int) $deleted;
+	}
 }

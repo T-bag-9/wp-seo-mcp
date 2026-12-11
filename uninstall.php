@@ -29,6 +29,7 @@ delete_option( 'wp_seo_mcp_webhook_outbox' );
 delete_option( 'wp_seo_mcp_site_id' );
 if ( function_exists( 'wp_clear_scheduled_hook' ) ) {
 	wp_clear_scheduled_hook( 'wp_seo_mcp_process_webhook_outbox' );
+	wp_clear_scheduled_hook( 'wp_seo_mcp_daily_retention' );
 }
 
 // ۲. حذف جدول لاگ، صف تایید، ایندکس محتوا و عملیات گروهی.
