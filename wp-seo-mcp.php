@@ -1,0 +1,629 @@
+<?php
+/**
+ * Plugin Name: WP SEO MCP
+ * Description: Standalone Model Context Protocol (MCP) server for AI-assisted WordPress SEO auditing and safe metadata management.
+ * Version:     3.3.0
+ * Author:      Custom Developer
+ * Requires at least: 6.0
+ * Requires PHP: 7.4
+ * License:     GPL-2.0-or-later
+ * Text Domain: wp-seo-mcp
+ */
+
+declare(strict_types=1);
+
+namespace WP_SEO_MCP;
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+define( 'WP_SEO_MCP_VERSION', '3.3.0' );
+define( 'WP_SEO_MCP_DB_VERSION', '2.3.0' );
+define( 'WP_SEO_MCP_FILE', __FILE__ );
+define( 'WP_SEO_MCP_DIR', plugin_dir_path( __FILE__ ) );
+define( 'WP_SEO_MCP_OPTION_KEY', 'wp_seo_mcp_settings' );
+
+/**
+ * تنظیمات پیش‌فرض افزونه (حالت امن Read-Only و غیرفعال در شروع).
+ */
+function get_default_settings(): array {
+	return [
+		'enabled'               => false,
+		'token_hash'            => '',
+		'api_tokens'            => [],
+		'bound_user_id'         => 0,
+		'execution_mode'        => 'read_only', // read_only | staging | live_safe
+		'allowed_post_types'    => [ 'post', 'page' ],
+		'allow_private_posts'   => false,
+		'protect_page_builders' => true,
+		'trust_proxy_headers'   => false,
+		'rate_limit_per_min'    => 60,
+		'log_retention_days'    => 90,
+		'allowed_cors_origins'        => [],
+		'tool_profile'                => 'full',
+		'allowed_tools'               => [],
+		'disabled_tools'              => [],
+		'enable_ai_markdown_delivery' => false,
+		'enable_ai_bot_telemetry'     => false,
+		'enable_indexnow'             => false,
+		'indexnow_key'                => '',
+		'ui_mode'                     => 'simple', // simple | developer
+		'wizard_completed'            => false,
+	];
+}
+
+/**
+ * دریافت تنظیمات فعلی ترکیب‌شده با مقادیر پیش‌فرض.
+ */
+function get_settings(): array {
+	$saved = get_option( WP_SEO_MCP_OPTION_KEY, [] );
+	if ( ! is_array( $saved ) ) {
+		$saved = [];
+	}
+
+	return wp_parse_args( $saved, get_default_settings() );
+}
+
+/**
+ * هوک فعال‌سازی: ایجاد جدول لاگ/Rollback و ذخیره تنظیمات اولیه.
+ */
+function activate_plugin(): void {
+	global $wpdb;
+
+	$table_name      = $wpdb->prefix . 'seo_mcp_logs';
+	$charset_collate = $wpdb->get_charset_collate();
+
+	$sql = "CREATE TABLE {$table_name} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	user_id bigint(20) unsigned NOT NULL DEFAULT 0,
+	client_id varchar(64) NOT NULL DEFAULT '',
+	tool_name varchar(100) NOT NULL,
+	post_id bigint(20) unsigned NOT NULL DEFAULT 0,
+	field_key varchar(191) NOT NULL DEFAULT '',
+	old_value longtext NULL,
+	new_value longtext NULL,
+	risk_level varchar(16) NOT NULL DEFAULT 'medium',
+	snapshot_hash varchar(64) NOT NULL DEFAULT '',
+	status varchar(20) NOT NULL DEFAULT 'pending',
+	batch_id varchar(64) NOT NULL DEFAULT '',
+	idempotency_key varchar(64) NOT NULL DEFAULT '',
+	approved_by bigint(20) unsigned NOT NULL DEFAULT 0,
+	approved_at datetime NULL DEFAULT NULL,
+	expires_at datetime NULL DEFAULT NULL,
+	locked_at datetime NULL DEFAULT NULL,
+	PRIMARY KEY  (id),
+	KEY post_id (post_id),
+	KEY status (status),
+	KEY batch_id (batch_id),
+	KEY idempotency_key (idempotency_key),
+	KEY created_at (created_at),
+	KEY expires_at (expires_at),
+	KEY locked_at (locked_at)
+) {$charset_collate};";
+
+	if ( ! function_exists( 'dbDelta' ) && file_exists( ABSPATH . 'wp-admin/includes/upgrade.php' ) ) {
+		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+	}
+	dbDelta( $sql );
+
+	$index_table = $wpdb->prefix . 'seo_mcp_index';
+	$index_sql   = "CREATE TABLE {$index_table} (
+	post_id bigint(20) unsigned NOT NULL,
+	post_type varchar(32) NOT NULL DEFAULT 'post',
+	editor_type varchar(16) NOT NULL DEFAULT 'classic',
+	url_path varchar(255) NOT NULL DEFAULT '',
+	title varchar(255) NOT NULL DEFAULT '',
+	focus_keyword varchar(255) NOT NULL DEFAULT '',
+	headings_text longtext NULL,
+	tokens_json longtext NULL,
+	outbound_links_json longtext NULL,
+	word_count int(11) unsigned NOT NULL DEFAULT 0,
+	is_noindex tinyint(1) NOT NULL DEFAULT 0,
+	click_depth smallint(6) NOT NULL DEFAULT -1,
+	inbound_count int(11) unsigned NOT NULL DEFAULT 0,
+	canonical_state varchar(24) NOT NULL DEFAULT 'self',
+	canonical_target varchar(255) NOT NULL DEFAULT '',
+	redirect_hops tinyint(3) unsigned NOT NULL DEFAULT 0,
+	in_sitemap tinyint(1) NOT NULL DEFAULT 1,
+	content_hash varchar(64) NOT NULL DEFAULT '',
+	indexed_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY  (post_id),
+	KEY post_type (post_type),
+	KEY url_path (url_path(191)),
+	KEY is_noindex (is_noindex),
+	KEY click_depth (click_depth),
+	KEY canonical_state (canonical_state),
+	KEY redirect_hops (redirect_hops)
+) {$charset_collate};";
+	dbDelta( $index_sql );
+
+	$jobs_table = $wpdb->prefix . 'seo_mcp_jobs';
+	$jobs_sql   = "CREATE TABLE {$jobs_table} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	batch_id varchar(64) NOT NULL DEFAULT '',
+	job_type varchar(40) NOT NULL DEFAULT '',
+	status varchar(20) NOT NULL DEFAULT 'queued',
+	idempotency_key varchar(64) NOT NULL DEFAULT '',
+	client_id varchar(64) NOT NULL DEFAULT '',
+	user_id bigint(20) unsigned NOT NULL DEFAULT 0,
+	total_items int(11) unsigned NOT NULL DEFAULT 0,
+	processed_items int(11) unsigned NOT NULL DEFAULT 0,
+	succeeded_items int(11) unsigned NOT NULL DEFAULT 0,
+	failed_items int(11) unsigned NOT NULL DEFAULT 0,
+	skipped_items int(11) unsigned NOT NULL DEFAULT 0,
+	dry_run tinyint(1) NOT NULL DEFAULT 0,
+	items_json longtext NULL,
+	results_json longtext NULL,
+	created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY  (id),
+	UNIQUE KEY batch_id (batch_id),
+	KEY status (status),
+	KEY idempotency_key (idempotency_key),
+	KEY created_at (created_at)
+) {$charset_collate};";
+	dbDelta( $jobs_sql );
+
+	$prev_db_ver = (string) get_option( 'wp_seo_mcp_db_version', '' );
+	$gsc_table   = $wpdb->prefix . 'seo_mcp_gsc_metrics';
+
+	// dbDelta() does not drop/replace an existing UNIQUE KEY of the same name; drop legacy 4-column metric_unique before upgrading to DB 2.3.0.
+	if ( '' !== $prev_db_ver && version_compare( $prev_db_ver, '2.3.0', '<' ) ) {
+		$existing_table = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $gsc_table ) );
+		if ( $existing_table === $gsc_table ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$idx_rows = $wpdb->get_results( "SHOW INDEX FROM {$gsc_table} WHERE Key_name = 'metric_unique'", defined( 'ARRAY_A' ) ? ARRAY_A : 'ARRAY_A' );
+			if ( is_array( $idx_rows ) && ! empty( $idx_rows ) ) {
+				$idx_cols = array_map( static fn( array $r ): string => (string) ( $r['Column_name'] ?? '' ), $idx_rows );
+				if ( ! in_array( 'search_scope', $idx_cols, true ) ) {
+					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					$wpdb->query( "ALTER TABLE {$gsc_table} DROP INDEX metric_unique" );
+				}
+			}
+		}
+	}
+
+	$gsc_sql   = "CREATE TABLE {$gsc_table} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	metric_date date NOT NULL,
+	dimension_type varchar(16) NOT NULL DEFAULT 'page_query',
+	search_scope varchar(16) NOT NULL DEFAULT 'web',
+	url_hash char(32) NOT NULL DEFAULT '',
+	page_url varchar(500) NOT NULL DEFAULT '',
+	post_id bigint(20) unsigned NOT NULL DEFAULT 0,
+	query_hash char(32) NOT NULL DEFAULT '',
+	query_text varchar(255) NOT NULL DEFAULT '',
+	clicks int(11) unsigned NOT NULL DEFAULT 0,
+	impressions int(11) unsigned NOT NULL DEFAULT 0,
+	ctr decimal(8,6) NOT NULL DEFAULT 0,
+	position decimal(8,3) NOT NULL DEFAULT 0,
+	synced_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY  (id),
+	UNIQUE KEY metric_unique (metric_date,dimension_type,search_scope,url_hash,query_hash),
+	KEY post_id (post_id),
+	KEY metric_date (metric_date),
+	KEY search_scope (search_scope)
+) {$charset_collate};";
+	dbDelta( $gsc_sql );
+
+	$bot_hits_table = $wpdb->prefix . 'seo_mcp_bot_hits';
+	$bot_hits_sql   = "CREATE TABLE {$bot_hits_table} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	hit_date date NOT NULL,
+	post_id bigint(20) unsigned NOT NULL DEFAULT 0,
+	bot_family varchar(48) NOT NULL DEFAULT '',
+	hit_type varchar(16) NOT NULL DEFAULT 'crawler',
+	hits int(11) unsigned NOT NULL DEFAULT 1,
+	PRIMARY KEY  (id),
+	UNIQUE KEY daily_bot_post (hit_date,post_id,bot_family,hit_type),
+	KEY hit_date (hit_date),
+	KEY bot_family (bot_family),
+	KEY post_id (post_id)
+) {$charset_collate};";
+	dbDelta( $bot_hits_sql );
+
+	update_option( 'wp_seo_mcp_db_version', WP_SEO_MCP_DB_VERSION, true );
+	delete_option( 'wp_seo_mcp_lock_timestamps' );
+
+	if ( false === get_option( WP_SEO_MCP_OPTION_KEY ) ) {
+		add_option( WP_SEO_MCP_OPTION_KEY, get_default_settings(), '', false );
+	}
+
+	$flush_oauth_rewrites = static function (): void {
+		require_once WP_SEO_MCP_DIR . 'includes/security/class-oauth-server.php';
+		( new Security\OAuth_Server() )->register_rewrite_rules();
+		if ( function_exists( 'flush_rewrite_rules' ) ) {
+			flush_rewrite_rules( false );
+		}
+	};
+
+	if ( ! function_exists( 'did_action' ) || did_action( 'init' ) ) {
+		$flush_oauth_rewrites();
+	} else {
+		add_action( 'init', $flush_oauth_rewrites, 99 );
+	}
+}
+register_activation_hook( __FILE__, __NAMESPACE__ . '\\activate_plugin' );
+
+/**
+ * ارتقای خودکار ساختار دیتابیس هنگام به‌روزرسانی افزونه.
+ */
+function maybe_upgrade_db(): void {
+	if ( get_option( 'wp_seo_mcp_db_version' ) !== WP_SEO_MCP_DB_VERSION ) {
+		activate_plugin();
+	}
+}
+
+// بارگذاری کلاس‌های سبک مورد نیاز فرانت‌اند (تشخیص آداپتور، نرمال‌سازی مسیر، اسکیما و llms.txt).
+require_once WP_SEO_MCP_DIR . 'includes/helpers/class-path-normalizer.php';
+require_once WP_SEO_MCP_DIR . 'includes/adapters/interface-seo-adapter.php';
+require_once WP_SEO_MCP_DIR . 'includes/adapters/class-yoast-adapter.php';
+require_once WP_SEO_MCP_DIR . 'includes/adapters/class-rankmath-adapter.php';
+require_once WP_SEO_MCP_DIR . 'includes/adapters/class-seopress-adapter.php';
+require_once WP_SEO_MCP_DIR . 'includes/adapters/class-aioseo-adapter.php';
+require_once WP_SEO_MCP_DIR . 'includes/adapters/class-native-adapter.php';
+require_once WP_SEO_MCP_DIR . 'includes/integrations/class-schema-runtime.php';
+require_once WP_SEO_MCP_DIR . 'includes/integrations/class-llms-runtime.php';
+require_once WP_SEO_MCP_DIR . 'includes/integrations/class-ai-crawler-governance.php';
+require_once WP_SEO_MCP_DIR . 'includes/integrations/class-ai-bot-telemetry.php';
+require_once WP_SEO_MCP_DIR . 'includes/integrations/class-indexnow-client.php';
+
+/**
+ * بارگذاری تنبل کلاس‌های امنیت، پروتکل MCP، آداپتورهای ریدایرکت، سرویس‌ها و ابزارها.
+ */
+function load_mcp_dependencies(): void {
+	static $loaded = false;
+	if ( $loaded ) {
+		return;
+	}
+	$loaded = true;
+
+	require_once WP_SEO_MCP_DIR . 'includes/helpers/class-elementor-dom-helper.php';
+	require_once WP_SEO_MCP_DIR . 'includes/helpers/class-main-content-extractor.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/interface-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-mutation-bus.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-meta-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-controls-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-elementor-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-gutenberg-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-schema-site-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-link-redirect-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-woocommerce-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/security/class-auth.php';
+	require_once WP_SEO_MCP_DIR . 'includes/security/class-oauth-server.php';
+	require_once WP_SEO_MCP_DIR . 'includes/security/class-guard.php';
+	require_once WP_SEO_MCP_DIR . 'includes/security/class-secret-vault.php';
+	require_once WP_SEO_MCP_DIR . 'includes/adapters/interface-redirect-adapter.php';
+	require_once WP_SEO_MCP_DIR . 'includes/adapters/class-rankmath-redirect-adapter.php';
+	require_once WP_SEO_MCP_DIR . 'includes/adapters/class-redirection-plugin-adapter.php';
+	require_once WP_SEO_MCP_DIR . 'includes/adapters/class-yoast-redirect-adapter.php';
+	require_once WP_SEO_MCP_DIR . 'includes/adapters/class-null-redirect-adapter.php';
+	require_once WP_SEO_MCP_DIR . 'includes/security/class-audit-logger.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mcp/class-tool-registry.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mcp/class-finding-formatter.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mcp/class-mcp-resources.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mcp/class-abilities-bridge.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mcp/class-jsonrpc-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mcp/class-rest-controller.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-gsc-store.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-gsc-client.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-content-decay-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-incident-triage-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-elementor-v2-service.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-gutenberg-service.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-content-indexer.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-internal-link-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-preflight-analyzer.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-entity-integrity-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-bulk-job-runner.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-report-generator.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-client-approval-portal.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-webhook-dispatcher.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-woocommerce-revenue-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-audit-posts.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-links.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-update-meta.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-media-alt.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-gsc.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-indexability.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-redirects.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-schema.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-taxonomies.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-elementor-audit.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-elementor-text.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-rendered-content.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-schema-graph.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-gsc-opportunities.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-cwv.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-seo-controls.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-gutenberg-blocks.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-site-health.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-internal-links-manager.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-bulk-operations.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-reports.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-woocommerce-seo.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-woocommerce-manager.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-diagnose-page.php';
+}
+
+/**
+ * راه‌اندازی تنبل Runtime کامل MCP (فقط در درخواست‌های REST/Abilities/Admin).
+ *
+ * @return array<string, object>
+ */
+function boot_mcp_runtime( bool $force_fresh = false ): array {
+	static $runtime = null;
+	if ( null !== $runtime && ! $force_fresh ) {
+		return $runtime;
+	}
+
+	load_mcp_dependencies();
+
+	$settings         = get_settings();
+	$auth             = new Security\Auth();
+	$guard            = new Security\Guard( $auth );
+	$adapter          = Adapters\Native_Adapter::detect_active_adapter();
+	$redirect_adapter = Adapters\Null_Redirect_Adapter::detect_active_redirect_adapter();
+	$logger           = new Security\Audit_Logger( $adapter, $auth, $redirect_adapter );
+	$registry         = new MCP\Tool_Registry();
+	$registry->set_profile( (string) ( $settings['tool_profile'] ?? 'full' ) );
+	$registry->set_tool_filters(
+		isset( $settings['allowed_tools'] ) && is_array( $settings['allowed_tools'] ) ? $settings['allowed_tools'] : [],
+		isset( $settings['disabled_tools'] ) && is_array( $settings['disabled_tools'] ) ? $settings['disabled_tools'] : []
+	);
+
+	$indexer     = new Integrations\Content_Indexer( $guard, $adapter, $redirect_adapter );
+	$gsc_store   = new Integrations\GSC_Store();
+	$gsc_client  = new Integrations\GSC_Client();
+	$link_engine = new Integrations\Internal_Link_Engine( $indexer );
+	$job_runner  = new Integrations\Bulk_Job_Runner( $guard, $adapter, $logger, $auth, $redirect_adapter, $indexer, $link_engine );
+
+	// ثبت ابزارهای پایه سئو.
+	( new Tools\Tool_Audit_Posts( $guard, $adapter ) )->register( $registry );
+	( new Tools\Tool_Internal_Links( $guard, $indexer ) )->register( $registry );
+	( new Tools\Tool_Internal_Links_Manager( $guard, $link_engine, $logger, $indexer ) )->register( $registry );
+	( new Tools\Tool_Bulk_Operations( $guard, $job_runner, $logger ) )->register( $registry );
+	( new Tools\Tool_Update_Meta( $guard, $adapter, $logger ) )->register( $registry );
+	( new Tools\Tool_Media_Alt( $guard, $logger ) )->register( $registry );
+
+	// ثبت ابزارهای پیشرفته سئو نسخه 1.1.0 و 1.2.0.
+	( new Tools\Tool_Indexability( $guard, $adapter, $indexer, $redirect_adapter, $gsc_client ) )->register( $registry );
+	( new Tools\Tool_Redirects( $guard, $logger, $redirect_adapter, $adapter, $indexer, $gsc_store, $job_runner ) )->register( $registry );
+	( new Tools\Tool_Schema( $guard, $adapter ) )->register( $registry );
+	( new Tools\Tool_Taxonomies( $guard, $adapter ) )->register( $registry );
+	( new Tools\Tool_Elementor_Audit( $guard ) )->register( $registry );
+	( new Tools\Tool_Elementor_Text( $guard, $logger ) )->register( $registry );
+
+	// ثبت ابزارهای نسخه 1.3.0+.
+	( new Tools\Tool_Rendered_Content( $guard, $adapter ) )->register( $registry );
+	( new Tools\Tool_Schema_Graph( $guard, $logger, $adapter ) )->register( $registry );
+	( new Tools\Tool_CWV( $guard ) )->register( $registry );
+	( new Tools\Tool_SEO_Controls( $guard, $logger ) )->register( $registry );
+	( new Tools\Tool_Gutenberg_Blocks( $guard, $logger ) )->register( $registry );
+	( new Tools\Tool_Site_Health( $guard, $adapter, $logger, $redirect_adapter ) )->register( $registry );
+
+	// ثبت ابزارهای Google Search Console در صورت پیکربندی (wp-config.php یا تنظیم رمزنگاری‌شده پیشخوان).
+	$report_generator   = new Integrations\Report_Generator( $guard, $adapter, $logger, $redirect_adapter, $indexer, $link_engine, $gsc_store );
+	$approval_portal    = new Integrations\Client_Approval_Portal( $logger );
+	$webhook_dispatcher = new Integrations\Webhook_Dispatcher();
+	$webhook_dispatcher->register_hooks();
+
+	( new Tools\Tool_Reports( $guard, $report_generator, $approval_portal, $webhook_dispatcher ) )->register( $registry );
+	if ( Tools\Tool_WooCommerce_SEO::is_woocommerce_active() ) {
+		( new Tools\Tool_WooCommerce_SEO( $guard, $adapter, $gsc_store ) )->register( $registry );
+		( new Tools\Tool_WooCommerce_Manager( $guard, $adapter, $logger, $redirect_adapter ) )->register( $registry );
+	}
+	( new Tools\Tool_Diagnose_Page( $adapter, $guard, $indexer, $gsc_store ) )->register( $registry );
+
+	if ( $gsc_client->is_configured() ) {
+		( new Tools\Tool_GSC( $gsc_client, $guard, $gsc_store ) )->register( $registry );
+		( new Tools\Tool_GSC_Opportunities( $gsc_client, $logger, $gsc_store, $guard, $adapter, $indexer ) )->register( $registry );
+	}
+
+	// هوک‌های سبک پل ناوگان آژانس / MainWP (فقط هنگام فعال بودن Runtime، بدون وابستگی اجباری).
+	add_filter(
+		'wp_seo_mcp_fleet_health_snapshot',
+		static function ( array $snapshot, string $connector = '' ) use ( $report_generator ): array {
+			if ( ! empty( $snapshot ) ) {
+				return $snapshot;
+			}
+			$days = isset( $snapshot['lookback_days'] ) ? (int) $snapshot['lookback_days'] : 28;
+			$snap = $report_generator->build_health_snapshot( $days );
+			if ( '' !== $connector ) {
+				$snap['connector'] = sanitize_key( $connector );
+			}
+			return $snap;
+		},
+		10,
+		2
+	);
+
+	add_filter(
+		'wp_seo_mcp_fleet_pending_queue',
+		static function ( array $queue_summary, int $limit = 50, string $connector = '' ) use ( $logger ): array {
+			if ( ! empty( $queue_summary ) ) {
+				return $queue_summary;
+			}
+			$safe_lim = max( 1, min( 100, $limit ) );
+			$rows     = $logger->get_logs( $safe_lim, Security\Audit_Logger::STATUS_PENDING );
+			$items    = [];
+			$stale    = 0;
+			foreach ( $rows as $row ) {
+				$is_stale = $logger->is_log_stale( $row );
+				if ( $is_stale ) {
+					$stale++;
+				}
+				$items[] = [
+					'log_id'     => (int) ( $row['id'] ?? 0 ),
+					'post_id'    => (int) ( $row['post_id'] ?? 0 ),
+					'tool_name'  => (string) ( $row['tool_name'] ?? '' ),
+					'field_key'  => (string) ( $row['field_key'] ?? '' ),
+					'risk_level' => (string) ( $row['risk_level'] ?? 'medium' ),
+					'batch_id'   => (string) ( $row['batch_id'] ?? '' ),
+					'is_stale'   => $is_stale,
+					'created_at' => (string) ( $row['created_at'] ?? '' ),
+				];
+			}
+			$out = [
+				'pending_count' => count( $items ),
+				'stale_count'   => $stale,
+				'items'         => $items,
+			];
+			if ( '' !== $connector ) {
+				$out['connector'] = sanitize_key( $connector );
+			}
+			return $out;
+		},
+		10,
+		3
+	);
+
+	add_filter(
+		'wp_seo_mcp_fleet_report_payload',
+		static function ( array $report_payload, string $report_type = 'executive_health', int $days = 30, string $connector = '' ) use ( $report_generator ): array {
+			if ( ! empty( $report_payload ) ) {
+				return $report_payload;
+			}
+			$res = $report_generator->generate( $report_type, 'json', [ 'days' => max( 1, min( 180, $days ) ), 'limit' => 50 ] );
+			if ( is_wp_error( $res ) || ! is_array( $res ) ) {
+				return [];
+			}
+			if ( '' !== $connector ) {
+				$res['connector'] = sanitize_key( $connector );
+			}
+			return $res;
+		},
+		10,
+		4
+	);
+
+	/**
+	 * هوک توسعه‌پذیری برای ثبت ابزارهای سفارشی اضافی.
+	 */
+	do_action( 'wp_seo_mcp_register_tools', $registry, $guard, $adapter, $logger );
+
+	$abilities_bridge = new MCP\Abilities_Bridge( $registry );
+	$resources        = new MCP\MCP_Resources( $guard, $adapter, $logger, $redirect_adapter, $report_generator );
+	$handler          = new MCP\JsonRpc_Handler( $registry, $auth, $resources );
+	$controller       = new MCP\Rest_Controller( $auth, $handler );
+	$oauth_server     = new Security\OAuth_Server();
+
+	$runtime = [
+		'auth'             => $auth,
+		'oauth_server'     => $oauth_server,
+		'guard'            => $guard,
+		'adapter'          => $adapter,
+		'redirect_adapter' => $redirect_adapter,
+		'logger'           => $logger,
+		'registry'         => $registry,
+		'indexer'          => $indexer,
+		'link_engine'      => $link_engine,
+		'job_runner'       => $job_runner,
+		'gsc_store'        => $gsc_store,
+		'gsc_client'       => $gsc_client,
+		'report_generator' => $report_generator,
+		'approval_portal'  => $approval_portal,
+		'webhooks'         => $webhook_dispatcher,
+		'abilities_bridge' => $abilities_bridge,
+		'resources'        => $resources,
+		'handler'          => $handler,
+		'controller'       => $controller,
+	];
+
+	return $runtime;
+}
+
+/**
+ * راه‌اندازی سبک افزونه روی plugins_loaded با اولویت 20 برای به حداقل رساندن سربار فرانت‌اند.
+ */
+function bootstrap(): void {
+	maybe_upgrade_db();
+
+	$adapter = Adapters\Native_Adapter::detect_active_adapter();
+	if ( $adapter instanceof Adapters\Native_Adapter ) {
+		$adapter->register_frontend_hooks();
+	}
+
+	( new Integrations\Schema_Runtime( $adapter->get_provider_name() ) )->register();
+	( new Integrations\Llms_Runtime( $adapter ) )->register();
+	( new Integrations\AI_Crawler_Governance() )->register();
+	( new Integrations\AI_Bot_Telemetry() )->register();
+	( new Integrations\IndexNow_Client( $adapter ) )->register();
+
+	// هوک‌های تنبل ایندکس محتوا: فقط هنگام ذخیره یا حذف واقعی پست بارگذاری می‌شوند.
+	$lazy_indexer = static function () use ( $adapter ): Integrations\Content_Indexer {
+		static $indexer = null;
+		if ( null === $indexer ) {
+			require_once WP_SEO_MCP_DIR . 'includes/helpers/class-elementor-dom-helper.php';
+			require_once WP_SEO_MCP_DIR . 'includes/integrations/class-elementor-v2-service.php';
+			require_once WP_SEO_MCP_DIR . 'includes/adapters/interface-redirect-adapter.php';
+			require_once WP_SEO_MCP_DIR . 'includes/security/class-auth.php';
+			require_once WP_SEO_MCP_DIR . 'includes/security/class-guard.php';
+			require_once WP_SEO_MCP_DIR . 'includes/integrations/class-content-indexer.php';
+			$guard   = new Security\Guard( new Security\Auth() );
+			$indexer = new Integrations\Content_Indexer( $guard, $adapter );
+		}
+		return $indexer;
+	};
+
+	add_action(
+		'save_post',
+		static function ( int $post_id, $post = null ) use ( $lazy_indexer ): void {
+			$lazy_indexer()->on_save_post( $post_id, $post );
+		},
+		20,
+		2
+	);
+	add_action(
+		'trashed_post',
+		static function ( int $post_id ) use ( $lazy_indexer ): void {
+			$lazy_indexer()->on_delete_post( $post_id );
+		},
+		20,
+		1
+	);
+	add_action(
+		'deleted_post',
+		static function ( int $post_id ) use ( $lazy_indexer ): void {
+			$lazy_indexer()->on_delete_post( $post_id );
+		},
+		20,
+		1
+	);
+
+	// ثبت مسیرهای Discovery استاندارد OAuth 2.1 (/.well-known/oauth-*).
+	require_once WP_SEO_MCP_DIR . 'includes/security/class-auth.php';
+	require_once WP_SEO_MCP_DIR . 'includes/security/class-oauth-server.php';
+	( new Security\OAuth_Server() )->register_well_known_hooks();
+
+	// ثبت تنبل مسیرهای REST API فقط هنگام مقداردهی REST.
+	add_action(
+		'rest_api_init',
+		static function (): void {
+			$runtime = boot_mcp_runtime();
+			$runtime['controller']->register_routes();
+			$runtime['oauth_server']->register_routes();
+			$runtime['approval_portal']->register_routes();
+		}
+	);
+
+	// ثبت تنبل Abilities فقط هنگام مقداردهی WP Abilities API.
+	add_action(
+		'wp_abilities_api_init',
+		static function (): void {
+			if ( ! function_exists( 'wp_register_ability' ) ) {
+				return;
+			}
+			$runtime = boot_mcp_runtime();
+			$runtime['abilities_bridge']->register_abilities();
+		}
+	);
+
+	if ( is_admin() ) {
+		require_once WP_SEO_MCP_DIR . 'admin/class-settings-page.php';
+		( new Admin\Settings_Page( null, null, null, static fn(): array => boot_mcp_runtime() ) )->register();
+	}
+}
+add_action( 'plugins_loaded', __NAMESPACE__ . '\\bootstrap', 20 );

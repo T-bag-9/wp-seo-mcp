@@ -1,0 +1,159 @@
+<?php
+declare(strict_types=1);
+
+if ( PHP_SAPI !== 'cli' && ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+$plugin_root = dirname( __DIR__ );
+
+echo "=== 1. Running PHP Syntax Lint (php -l) ===\n";
+
+$iterator = new RecursiveIteratorIterator(
+	new RecursiveDirectoryIterator( $plugin_root, FilesystemIterator::SKIP_DOTS )
+);
+
+$lint_total  = 0;
+$lint_failed = 0;
+
+foreach ( $iterator as $file ) {
+	if ( ! $file instanceof SplFileInfo || ! $file->isFile() || 'php' !== strtolower( $file->getExtension() ) ) {
+		continue;
+	}
+
+	$path = $file->getPathname();
+	$lint_total++;
+	$cmd    = escapeshellarg( PHP_BINARY ) . ' -l ' . escapeshellarg( $path ) . ' 2>&1';
+	$output = [];
+	$code   = 0;
+	exec( $cmd, $output, $code );
+
+	if ( 0 !== $code ) {
+		$lint_failed++;
+		fwrite( STDERR, "  [LINT FAIL] {$path}: " . implode( ' ', $output ) . "\n" );
+	}
+}
+
+printf( "Linted %d PHP files (%d failed).\n\n", $lint_total, $lint_failed );
+
+echo "=== 2. Running Test Suites ===\n";
+require_once __DIR__ . '/bootstrap.php';
+require_once __DIR__ . '/test-security-auth.php';
+require_once __DIR__ . '/test-transactions-rollback.php';
+require_once __DIR__ . '/test-v130-regression.php';
+require_once __DIR__ . '/test-adapters-parity.php';
+require_once __DIR__ . '/test-elementor-v2.php';
+require_once __DIR__ . '/test-gutenberg.php';
+require_once __DIR__ . '/test-seopress-aioseo.php';
+require_once __DIR__ . '/test-site-health-mcp-v2.php';
+require_once __DIR__ . '/test-content-indexer.php';
+require_once __DIR__ . '/test-internal-link-engine.php';
+require_once __DIR__ . '/test-bulk-operations.php';
+require_once __DIR__ . '/test-gsc-store.php';
+require_once __DIR__ . '/test-content-decay.php';
+require_once __DIR__ . '/test-reports-woocommerce.php';
+require_once __DIR__ . '/test-boot-contract.php';
+require_once __DIR__ . '/test-mutation-bus.php';
+require_once __DIR__ . '/test-agent-dx.php';
+require_once __DIR__ . '/test-wave53-scale-and-ui.php';
+require_once __DIR__ . '/test-p0-hotfixes.php';
+require_once __DIR__ . '/test-p1-fixes.php';
+require_once __DIR__ . '/test-p2-scale-and-polish.php';
+require_once __DIR__ . '/test-gemini-oauth-mcp.php';
+require_once __DIR__ . '/test-woocommerce-manager-v182.php';
+require_once __DIR__ . '/test-wave6a-security-and-locks.php';
+require_once __DIR__ . '/test-wave6b-dx-profiles-stale.php';
+require_once __DIR__ . '/test-wave7-guards-preflight.php';
+require_once __DIR__ . '/test-wave8a-aeo-telemetry-citation.php';
+require_once __DIR__ . '/test-wave8b-indexnow-watchdog-redirects.php';
+require_once __DIR__ . '/test-wave9-agency-mcp-atomic.php';
+require_once __DIR__ . '/test-wave10a-citation-cwv-schema.php';
+require_once __DIR__ . '/test-wave10b-verification-regression.php';
+require_once __DIR__ . '/test-wave10c-crawler-governance.php';
+require_once __DIR__ . '/test-wave11a-site-architecture-graph.php';
+require_once __DIR__ . '/test-wave11b-entity-integrity.php';
+require_once __DIR__ . '/test-wave12a-url-inspection.php';
+require_once __DIR__ . '/test-wave12b-ai-search-anomalies.php';
+require_once __DIR__ . '/test-wave13a-mcp-playbooks.php';
+require_once __DIR__ . '/test-wave13b-multilingual-merchant.php';
+require_once __DIR__ . '/test-wave14a-agency-federation.php';
+require_once __DIR__ . '/test-wave14b-v300-release.php';
+require_once __DIR__ . '/test-wave15a-admin-ux-foundation.php';
+require_once __DIR__ . '/test-wave15b-wizard-and-controls-ui.php';
+require_once __DIR__ . '/test-wave15c-protocol-abilities-v310.php';
+require_once __DIR__ . '/test-wave16a-incident-triage.php';
+require_once __DIR__ . '/test-wave16b-impact-baseline-v320.php';
+require_once __DIR__ . '/test-wave17a-woo-revenue-intelligence.php';
+require_once __DIR__ . '/test-wave17b-mainwp-bridge-v330.php';
+
+$suites = [
+	'Security & Auth'       => 'run_security_auth_tests',
+	'Transactions/Rollback' => 'run_transactions_rollback_tests',
+	'v1.3.0 Regression'     => 'run_v130_regression_tests',
+	'Adapters Parity'       => 'run_adapters_parity_tests',
+	'Elementor V2'          => 'run_elementor_v2_tests',
+	'Gutenberg Blocks'      => 'run_gutenberg_tests',
+	'SEOPress & AIOSEO'     => 'run_seopress_aioseo_tests',
+	'Site Health & MCP V2'  => 'run_site_health_mcp_v2_tests',
+	'Content Indexer'       => 'run_content_indexer_tests',
+	'Internal Link Engine'  => 'run_internal_link_engine_tests',
+	'Bulk Operations'       => 'run_bulk_operations_tests',
+	'GSC Store & Sync'      => 'run_gsc_store_tests',
+	'Content Decay'         => 'run_content_decay_tests',
+	'Reports & WooCommerce' => 'run_reports_woocommerce_tests',
+	'Boot Contract'         => 'run_boot_contract_tests',
+	'Mutation Bus (v1.8.0)' => 'run_mutation_bus_tests',
+	'Agent-DX (v1.8.0)'     => 'run_agent_dx_tests',
+	'Wave 5.3 Scale & UI'   => 'run_wave53_scale_and_ui_tests',
+	'P0 Hotfixes'             => 'run_p0_hotfixes_tests',
+	'P1 Stability & Rollback' => 'run_p1_fixes_tests',
+	'P2 Scale & Polish'       => 'run_p2_scale_and_polish_tests',
+	'Gemini OAuth & MCP'      => 'run_gemini_oauth_mcp_tests',
+	'WooCommerce v1.8.2'      => 'run_woocommerce_manager_v182_tests',
+	'Wave 6A Security/Locks'  => 'run_wave6a_security_and_locks_tests',
+	'Wave 6B DX/Profiles'     => 'run_wave6b_dx_profiles_stale_tests',
+	'Wave 7 Guards/Preflight' => 'run_wave7_guards_preflight_tests',
+	'Wave 8A AEO/Telemetry'   => 'run_wave8a_aeo_telemetry_citation_tests',
+	'Wave 8B IndexNow/Watchdog' => 'run_wave8b_indexnow_watchdog_redirects_tests',
+	'Wave 9 Agency/MCP/Atomic'  => 'run_wave9_agency_mcp_atomic_tests',
+	'Wave 10A Citation/CWV/Sch' => 'run_wave10a_citation_cwv_schema_tests',
+	'Wave 10B Verify/Drift/Reg' => 'run_wave10b_verification_regression_tests',
+	'Wave 10C Crawler Govern.'  => 'run_wave10c_crawler_governance_tests',
+	'Wave 11A Site Arch. Graph' => 'run_wave11a_site_architecture_graph_tests',
+	'Wave 11B Entity/Fresh/Lnk' => 'run_wave11b_entity_integrity_tests',
+	'Wave 12A URL Inspection'   => 'run_wave12a_url_inspection_tests',
+	'Wave 12B AI Search/Anom.'  => 'run_wave12b_ai_search_anomalies_tests',
+	'Wave 13A MCP Playbooks'    => 'run_wave13a_mcp_playbooks_tests',
+	'Wave 13B Multiling/Merch.' => 'run_wave13b_multilingual_merchant_tests',
+	'Wave 14A Agency Federat.'  => 'run_wave14a_agency_federation_tests',
+	'Wave 14B v3.0.0 Release'   => 'run_wave14b_v300_release_tests',
+	'Wave 15A Admin UX Found.'  => 'run_wave15a_admin_ux_foundation_tests',
+	'Wave 15B Wizard & Controls'=> 'run_wave15b_wizard_and_controls_ui_tests',
+	'Wave 15C Proto/Abil/v3.1'  => 'run_wave15c_protocol_abilities_v310_tests',
+	'Wave 16A Incident Triage'  => 'run_wave16a_incident_triage_tests',
+	'Wave 16B Impact/Base v3.2' => 'run_wave16b_impact_baseline_v320_tests',
+	'Wave 17A Woo Revenue/GSC'  => 'run_wave17a_woo_revenue_intelligence_tests',
+	'Wave 17B MainWP Bridge v3.3'=> 'run_wave17b_mainwp_bridge_v330_tests',
+];
+
+foreach ( $suites as $label => $fn ) {
+	$before_pass = $GLOBALS['wp_test_stats']['passed'];
+	$before_fail = $GLOBALS['wp_test_stats']['failed'];
+	$fn();
+	$delta_pass = $GLOBALS['wp_test_stats']['passed'] - $before_pass;
+	$delta_fail = $GLOBALS['wp_test_stats']['failed'] - $before_fail;
+	printf( "  %-24s -> PASS: %d | FAIL: %d\n", $label, $delta_pass, $delta_fail );
+}
+
+$total_pass = $GLOBALS['wp_test_stats']['passed'];
+$total_fail = $GLOBALS['wp_test_stats']['failed'];
+
+echo "\n=== Summary ===\n";
+printf( "Total Assertions: %d PASS, %d FAIL | Lint Errors: %d\n", $total_pass, $total_fail, $lint_failed );
+
+if ( $lint_failed > 0 || $total_fail > 0 ) {
+	exit( 1 );
+}
+
+echo "ALL CHECKS PASSED!\n";
+exit( 0 );

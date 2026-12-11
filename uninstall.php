@@ -1,0 +1,54 @@
+<?php
+declare(strict_types=1);
+
+if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
+	exit;
+}
+
+global $wpdb;
+
+// ۱. حذف تنظیمات و نسخه دیتابیس افزونه.
+delete_option( 'wp_seo_mcp_settings' );
+delete_option( 'wp_seo_mcp_token_telemetry' );
+delete_option( 'wp_seo_mcp_db_version' );
+delete_option( 'wp_seo_mcp_llms_txt' );
+delete_option( 'wp_seo_mcp_gsc_config' );
+delete_option( 'wp_seo_mcp_report_branding' );
+delete_option( 'wp_seo_mcp_log_locks' );
+delete_option( 'wp_seo_mcp_lock_timestamps' );
+delete_option( 'wp_seo_mcp_oauth_clients' );
+delete_option( 'wp_seo_mcp_oauth_tokens' );
+delete_option( 'wp_seo_mcp_oauth_refresh_tokens' );
+delete_option( 'wp_seo_mcp_indexnow_last_status' );
+delete_option( 'wp_seo_mcp_approval_tokens' );
+delete_option( 'wp_seo_mcp_cwv_history' );
+delete_option( 'wp_seo_mcp_crawler_policy' );
+delete_option( 'wp_seo_mcp_gsc_inspection_quota' );
+delete_option( 'wp_seo_mcp_webhooks' );
+delete_option( 'wp_seo_mcp_site_id' );
+
+// ۲. حذف جدول لاگ، صف تایید، ایندکس محتوا و عملیات گروهی.
+$table_name  = $wpdb->prefix . 'seo_mcp_logs';
+$index_table = $wpdb->prefix . 'seo_mcp_index';
+$jobs_table  = $wpdb->prefix . 'seo_mcp_jobs';
+$gsc_table      = $wpdb->prefix . 'seo_mcp_gsc_metrics';
+$bot_hits_table = $wpdb->prefix . 'seo_mcp_bot_hits';
+// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+$wpdb->query( "DROP TABLE IF EXISTS {$table_name}" );
+// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+$wpdb->query( "DROP TABLE IF EXISTS {$index_table}" );
+// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+$wpdb->query( "DROP TABLE IF EXISTS {$jobs_table}" );
+// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+$wpdb->query( "DROP TABLE IF EXISTS {$gsc_table}" );
+// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+$wpdb->query( "DROP TABLE IF EXISTS {$bot_hits_table}" );
+
+// ۳. پاکسازی Transientهای Rate Limit، کش GSC و نمایش یک‌باره توکن.
+$wpdb->query(
+	$wpdb->prepare(
+		"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s",
+		$wpdb->esc_like( '_transient_wp_seo_mcp_' ) . '%',
+		$wpdb->esc_like( '_transient_timeout_wp_seo_mcp_' ) . '%'
+	)
+);
