@@ -24,6 +24,7 @@ define( 'WP_SEO_MCP_DB_VERSION', '2.3.0' );
 define( 'WP_SEO_MCP_FILE', __FILE__ );
 define( 'WP_SEO_MCP_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WP_SEO_MCP_OPTION_KEY', 'wp_seo_mcp_settings' );
+define( 'WP_SEO_MCP_RETENTION_CRON_HOOK', 'wp_seo_mcp_daily_retention' );
 
 /**
  * تنظیمات پیش‌فرض افزونه (حالت امن Read-Only و غیرفعال در شروع).
@@ -296,8 +297,76 @@ function activate_plugin(): void {
 	} else {
 		add_action( 'init', $flush_oauth_rewrites, 99 );
 	}
+
+	schedule_retention_cron();
 }
 register_activation_hook( __FILE__, __NAMESPACE__ . '\\activate_plugin' );
+
+/**
+ * زمان‌بندی کرون روزانه سبک برای هرس خودکار داده‌های قدیمی.
+ */
+function schedule_retention_cron(): void {
+	if ( function_exists( 'wp_next_scheduled' ) && function_exists( 'wp_schedule_event' ) ) {
+		if ( ! wp_next_scheduled( WP_SEO_MCP_RETENTION_CRON_HOOK ) ) {
+			wp_schedule_event( time() + 3600, 'daily', WP_SEO_MCP_RETENTION_CRON_HOOK );
+		}
+	}
+}
+
+/**
+ * هوک غیرفعال‌سازی: پاکسازی تمام کرون‌های زمان‌بندی‌شده افزونه.
+ */
+function deactivate_plugin(): void {
+	if ( function_exists( 'wp_clear_scheduled_hook' ) ) {
+		wp_clear_scheduled_hook( WP_SEO_MCP_RETENTION_CRON_HOOK );
+		wp_clear_scheduled_hook( 'wp_seo_mcp_process_webhook_outbox' );
+	}
+}
+if ( function_exists( 'register_deactivation_hook' ) ) {
+	register_deactivation_hook( __FILE__, __NAMESPACE__ . '\\deactivate_plugin' );
+}
+
+/**
+ * اجرای روزانه هرس خودکار لاگ‌ها، GSC، توکن‌های منقضی OAuth، بازدید ربات‌های AI و Jobهای قدیمی.
+ *
+ * @return array<string, int|bool>
+ */
+function run_daily_retention(): array {
+	$lock_key   = '_wp_seo_mcp_lock_daily_retention';
+	$lock_token = Security\Atomic_Lock::acquire( $lock_key, 60, 0 );
+	if ( null === $lock_token ) {
+		return [ 'skipped_locked' => true ];
+	}
+
+	try {
+		load_mcp_dependencies();
+
+		$settings = get_settings();
+		$log_days = max( 1, min( 365, (int) ( $settings['log_retention_days'] ?? 90 ) ) );
+		$adapter  = Adapters\Native_Adapter::detect_active_adapter();
+		$auth     = new Security\Auth();
+		$guard    = new Security\Guard( $auth );
+		$logger   = new Security\Audit_Logger( $adapter, $auth );
+
+		$pruned_logs   = $logger->prune_old_logs( $log_days );
+		$pruned_gsc    = ( new Integrations\GSC_Store() )->prune_old_metrics( 180 );
+		$oauth_pruned  = Security\OAuth_Server::prune_expired_tokens();
+		$pruned_bots   = ( new Integrations\AI_Bot_Telemetry() )->purge_old_hits( 90 );
+		$pruned_jobs   = ( new Integrations\Bulk_Job_Runner( $guard, $adapter, $logger, $auth ) )->prune_old_jobs( 30 );
+
+		return [
+			'skipped_locked'       => false,
+			'pruned_logs'          => $pruned_logs,
+			'pruned_gsc'           => $pruned_gsc,
+			'pruned_oauth_access'  => (int) ( $oauth_pruned['pruned_access'] ?? 0 ),
+			'pruned_oauth_refresh' => (int) ( $oauth_pruned['pruned_refresh'] ?? 0 ),
+			'pruned_bot_hits'      => $pruned_bots,
+			'pruned_jobs'          => $pruned_jobs,
+		];
+	} finally {
+		Security\Atomic_Lock::release( $lock_key, $lock_token );
+	}
+}
 
 /**
  * ارتقای خودکار ساختار دیتابیس هنگام به‌روزرسانی افزونه با قفل اتمیک مالک‌محور (جلوگیری از اجرای هم‌زمان dbDelta).
@@ -704,7 +773,11 @@ function bootstrap(): void {
 		}
 	);
 
+	// ثبت کرون روزانه هرس خودکار داده‌های قدیمی (فقط هنگام اجرا یا ادمین، صفر سربار فرانت‌اند).
+	add_action( WP_SEO_MCP_RETENTION_CRON_HOOK, __NAMESPACE__ . '\\run_daily_retention' );
+
 	if ( is_admin() ) {
+		schedule_retention_cron();
 		require_once WP_SEO_MCP_DIR . 'admin/class-settings-page.php';
 		( new Admin\Settings_Page( null, null, null, static fn(): array => boot_mcp_runtime() ) )->register();
 	}

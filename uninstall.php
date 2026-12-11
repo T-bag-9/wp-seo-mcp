@@ -26,6 +26,9 @@ delete_option( 'wp_seo_mcp_crawler_policy' );
 delete_option( 'wp_seo_mcp_gsc_inspection_quota' );
 delete_option( 'wp_seo_mcp_webhooks' );
 delete_option( 'wp_seo_mcp_site_id' );
+if ( function_exists( 'wp_clear_scheduled_hook' ) ) {
+	wp_clear_scheduled_hook( 'wp_seo_mcp_daily_retention' );
+}
 
 // ۲. حذف جدول لاگ، صف تایید، ایندکس محتوا و عملیات گروهی.
 $table_name  = $wpdb->prefix . 'seo_mcp_logs';

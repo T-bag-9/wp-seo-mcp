@@ -791,6 +791,51 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 						$rows = array_values( array_filter( $rows, static fn( $r ) => false !== stripos( (string) ( $r['sources'] ?? '' ), $needle ) ) );
 					}
 				}
+				if ( 'wp_seo_mcp_bot_hits' === $table && preg_match( '/GROUP BY\s+bot_family,\s*hit_type/i', $rest ) ) {
+					$grouped = [];
+					foreach ( $rows as $r ) {
+						$fam = (string) ( $r['bot_family'] ?? '' );
+						$typ = (string) ( $r['hit_type'] ?? 'crawler' );
+						$gk  = $fam . "\0" . $typ;
+						if ( ! isset( $grouped[ $gk ] ) ) {
+							$grouped[ $gk ] = [
+								'bot_family' => $fam,
+								'hit_type'   => $typ,
+								'total_hits' => 0,
+							];
+						}
+						$grouped[ $gk ]['total_hits'] += (int) ( $r['hits'] ?? 0 );
+					}
+					$rows = array_values( $grouped );
+					usort( $rows, static fn( array $a, array $b ): int => (int) $b['total_hits'] <=> (int) $a['total_hits'] );
+				}
+				if ( 'wp_seo_mcp_bot_hits' === $table && preg_match( '/GROUP BY\s+post_id/i', $rest ) ) {
+					if ( preg_match( '/post_id\s*>\s*0/i', $rest ) ) {
+						$rows = array_values( array_filter( $rows, static fn( $r ) => (int) ( $r['post_id'] ?? 0 ) > 0 ) );
+					}
+					$grouped = [];
+					foreach ( $rows as $r ) {
+						$pid = (int) ( $r['post_id'] ?? 0 );
+						if ( ! isset( $grouped[ $pid ] ) ) {
+							$grouped[ $pid ] = [
+								'post_id'       => $pid,
+								'total_hits'    => 0,
+								'referral_hits' => 0,
+								'crawler_hits'  => 0,
+							];
+						}
+						$h   = (int) ( $r['hits'] ?? 0 );
+						$typ = (string) ( $r['hit_type'] ?? 'crawler' );
+						$grouped[ $pid ]['total_hits'] += $h;
+						if ( 'referral' === $typ ) {
+							$grouped[ $pid ]['referral_hits'] += $h;
+						} else {
+							$grouped[ $pid ]['crawler_hits'] += $h;
+						}
+					}
+					$rows = array_values( $grouped );
+					usort( $rows, static fn( array $a, array $b ): int => (int) $b['total_hits'] <=> (int) $a['total_hits'] );
+				}
 				if ( 'wp_seo_mcp_gsc_metrics' === $table && preg_match( '/GROUP BY\s+([a-zA-Z0-9_,\s]+?)(?:\s+ORDER|\s+LIMIT|$)/is', $rest, $gm ) ) {
 					$gb_cols = array_map( 'trim', explode( ',', strtolower( $gm[1] ) ) );
 					$grouped = [];
@@ -996,6 +1041,18 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 				];
 				return 1;
 			}
+			if ( preg_match( "/DELETE FROM\s+wp_seo_mcp_jobs\s+WHERE\s+status IN \('completed', 'cancelled'\)\s+AND\s+updated_at\s*<\s*'([^']+)'/i", $query, $m ) ) {
+				$cutoff  = stripslashes( $m[1] );
+				$deleted = 0;
+				foreach ( ( $this->tables['wp_seo_mcp_jobs'] ?? [] ) as $k => $row ) {
+					$st = (string) ( $row['status'] ?? '' );
+					if ( in_array( $st, [ 'completed', 'cancelled' ], true ) && (string) ( $row['updated_at'] ?? '' ) < $cutoff ) {
+						unset( $this->tables['wp_seo_mcp_jobs'][ $k ] );
+						$deleted++;
+					}
+				}
+				return $deleted;
+			}
 			if ( preg_match( "/DELETE FROM\s+wp_seo_mcp_bot_hits\s+WHERE\s+hit_date\s*<\s*'([^']+)'/i", $query, $m ) ) {
 				$cutoff  = stripslashes( $m[1] );
 				$deleted = 0;
@@ -1156,6 +1213,7 @@ function apply_filters( string $hook, $val, ...$args ) {
 	return $val;
 }
 function register_activation_hook( string $file, $cb ): void {}
+function register_deactivation_hook( string $file, $cb ): void {}
 function register_rest_route( string $ns, string $route, array $args ): void {}
 function dbDelta( $sql ): array {
 	$GLOBALS['wpdb']->last_ddl[] = (string) $sql;

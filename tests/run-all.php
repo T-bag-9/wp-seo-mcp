@@ -89,6 +89,7 @@ require_once __DIR__ . '/test-batch1-oauth-hardening.php';
 require_once __DIR__ . '/test-mission2-mutation-reliability.php';
 require_once __DIR__ . '/test-mission3-bridges-and-portal.php';
 require_once __DIR__ . '/test-mission4-php83-release-v331.php';
+require_once __DIR__ . '/test-mission7-retention-cron-telemetry.php';
 
 $suites = [
 	'Security & Auth'       => 'run_security_auth_tests',
@@ -142,6 +143,7 @@ $suites = [
 	'Mission 2 Mutation Bus'    => 'run_mission2_mutation_reliability_tests',
 	'Mission 3 Bridges & Portal'=> 'run_mission3_bridges_and_portal_tests',
 	'Mission 4 PHP 8.3 & v3.3.1'=> 'run_mission4_php83_release_v331_tests',
+	'Mission 7 Retention & SQL' => 'run_mission7_retention_cron_telemetry_tests',
 ];
 
 foreach ( $suites as $label => $fn ) {
