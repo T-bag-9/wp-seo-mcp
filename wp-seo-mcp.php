@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP SEO MCP
  * Description: Standalone Model Context Protocol (MCP) server for AI-assisted WordPress SEO auditing and safe metadata management.
- * Version:     3.3.1
+ * Version:     3.4.0
  * Author:      Custom Developer
  * Requires at least: 6.0
  * Requires PHP: 8.3
@@ -18,7 +18,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'WP_SEO_MCP_VERSION', '3.3.1' );
+define( 'WP_SEO_MCP_VERSION', '3.4.0' );
 define( 'WP_SEO_MCP_MIN_PHP', '8.3.0' );
 define( 'WP_SEO_MCP_DB_VERSION', '2.3.0' );
 define( 'WP_SEO_MCP_FILE', __FILE__ );

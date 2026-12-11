@@ -4,7 +4,7 @@ Tags: seo, mcp, ai, rank-math, yoast, elementor, gutenberg, woocommerce
 Requires at least: 6.0
 Tested up to: 6.9
 Requires PHP: 8.3
-Stable tag: 3.3.1
+Stable tag: 3.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -27,6 +27,11 @@ Key capabilities:
 * HTTPS enabled for non-local MCP and OAuth 2.1 connections
 
 == Changelog ==
+
+= 3.4.0 =
+* MCP Protocol: Added hybrid Stateful/Stateless Mcp-Session-Id persistence (actor-bound transients on initialize) and real session teardown on HTTP DELETE.
+* Webhooks & SSRF: Replaced synchronous webhook dispatch on internal hooks with a bounded atomic Outbox (wp_seo_mcp_webhook_outbox) featuring idempotency deduplication, exponential backoff retries, and WP-Cron processing; hardened SSRF guards across Webhook_Dispatcher and Tool_Site_Health with DNS A+AAAA inspection, IPv6/IPv4-mapped private range blocking, fail-closed DNS handling, and per-hop redirect validation.
+* Retention & Telemetry: Added an atomic-locked daily retention cron (wp_seo_mcp_daily_retention) pruning old finalized logs, GSC rows, expired OAuth tokens, bot hits, and completed bulk jobs with deactivation/uninstall cleanup; rewrote AI_Bot_Telemetry::get_summary() with SQL GROUP BY to eliminate the silent 500-row truncation ceiling.
 
 = 3.3.1 =
 * Policy: Officially raised minimum supported PHP version to 8.3 with runtime activation and bootstrap version guards.
