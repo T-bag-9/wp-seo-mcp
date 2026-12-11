@@ -202,6 +202,12 @@ class OAuth_Server {
 		if ( $served ) {
 			return true;
 		}
+		$route = ( is_object( $request ) && method_exists( $request, 'get_route' ) )
+			? (string) $request->get_route()
+			: '';
+		if ( ! str_starts_with( $route, '/' . self::REST_NAMESPACE . '/' ) ) {
+			return false;
+		}
 		$headers = method_exists( $result, 'get_headers' ) ? $result->get_headers() : [];
 		$ctype   = (string) ( $headers['Content-Type'] ?? '' );
 		$data    = method_exists( $result, 'get_data' ) ? $result->get_data() : null;

@@ -29,8 +29,9 @@ class Incident_Triage_Engine {
 	public const STATE_RECOVERY = 'recovery';
 	public const STATE_CRITICAL = 'critical';
 
-	private const MAX_CANDIDATE_POSTS = 10;
-	private const MAX_RENDERED_CHECKS = 3;
+	private const MAX_CANDIDATE_POSTS     = 10;
+	private const MAX_RENDERED_CHECKS     = 3;
+	public const DEFAULT_TIME_BUDGET_SEC  = 8.0;
 
 	private Content_Decay_Engine $decay_engine;
 	private Audit_Logger $logger;
@@ -65,7 +66,12 @@ class Incident_Triage_Engine {
 	 * @return array<string, mixed>|WP_Error
 	 */
 	public function triage( array $args = [] ) {
-		$started_at = microtime( true );
+		$started_at      = microtime( true );
+		$time_budget_sec = isset( $args['time_budget_sec'] )
+			? max( 0.0, min( 30.0, (float) $args['time_budget_sec'] ) )
+			: self::DEFAULT_TIME_BUDGET_SEC;
+		$budget_exceeded = false;
+		$skipped_stages  = [];
 
 		$post_id = ! empty( $args['post_id'] ) ? absint( $args['post_id'] ) : 0;
 		if ( $post_id > 0 ) {
@@ -99,17 +105,23 @@ class Incident_Triage_Engine {
 			return $anomaly_res;
 		}
 
-		// ۲. اجرای نگهبان اثر تغییرات قبلی (Impact Watchdog) برای کشف رگرسیون قابل Rollback.
-		$watchdog_res = $this->decay_engine->run_impact_watchdog(
-			[
-				'post_id'          => $post_id,
-				'window_days'      => max( 7, min( 28, (int) ( $args['window_days'] ?? 14 ) ) ),
-				'days'             => max( 28, min( 180, $days * 2 ) ),
-				'limit'            => $limit,
-				'min_drop_percent' => (float) ( $args['min_drop_percent'] ?? 25.0 ),
-				'min_prev_clicks'  => (int) ( $args['min_prev_clicks'] ?? 10 ),
-			]
-		);
+		// ۲. اجرای نگهبان اثر تغییرات قبلی (Impact Watchdog) برای کشف رگرسیون قابل Rollback (تحت بودجه زمانی ۸ ثانیه‌ای).
+		if ( ( microtime( true ) - $started_at ) >= $time_budget_sec ) {
+			$budget_exceeded  = true;
+			$skipped_stages[] = 'impact_watchdog';
+			$watchdog_res     = [ 'alerts' => [] ];
+		} else {
+			$watchdog_res = $this->decay_engine->run_impact_watchdog(
+				[
+					'post_id'          => $post_id,
+					'window_days'      => max( 7, min( 28, (int) ( $args['window_days'] ?? 14 ) ) ),
+					'days'             => max( 28, min( 180, $days * 2 ) ),
+					'limit'            => $limit,
+					'min_drop_percent' => (float) ( $args['min_drop_percent'] ?? 25.0 ),
+					'min_prev_clicks'  => (int) ( $args['min_prev_clicks'] ?? 10 ),
+				]
+			);
+		}
 
 		$anomalies          = isset( $anomaly_res['anomalies'] ) && is_array( $anomaly_res['anomalies'] ) ? $anomaly_res['anomalies'] : [];
 		$unintended_noindex = isset( $anomaly_res['unintended_noindex'] ) && is_array( $anomaly_res['unintended_noindex'] ) ? $anomaly_res['unintended_noindex'] : [];
@@ -400,6 +412,11 @@ class Incident_Triage_Engine {
 			$has_rendered_noindex_drift = false;
 
 			foreach ( array_slice( $candidate_ids, 0, self::MAX_RENDERED_CHECKS ) as $cid ) {
+				if ( ( microtime( true ) - $started_at ) >= $time_budget_sec ) {
+					$budget_exceeded  = true;
+					$skipped_stages[] = 'rendered_html_drift';
+					break;
+				}
 				$signals['rendered_checks_run']++;
 				$chk = $auditor->audit_stored_vs_rendered( $cid, false, 'main' );
 				if ( is_wp_error( $chk ) ) {
@@ -583,6 +600,10 @@ class Incident_Triage_Engine {
 			'rendered_checks'       => $rendered_checks,
 			'findings_count'        => count( $findings ),
 			'findings'              => $findings,
+			'partial'               => $budget_exceeded,
+			'budget_exceeded'       => $budget_exceeded,
+			'skipped_stages'        => array_values( array_unique( $skipped_stages ) ),
+			'time_budget_sec'       => $time_budget_sec,
 			'elapsed_ms'            => $elapsed_ms,
 			'methodology_note'      => 'Incident triage synthesizes verified GSC time-series anomalies, Audit_Logger mutations, adapter robots/canonical state, Site Architecture Graph rows, and optional live HTML drift checks. Probable causes reflect observable correlations and do not claim proven external search algorithm causation.',
 			'content_trust'         => 'untrusted_external_data',

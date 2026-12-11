@@ -673,6 +673,78 @@ function boot_mcp_runtime( bool $force_fresh = false ): array {
 }
 
 /**
+ * ثبت سبک هوک‌های Discovery استاندارد OAuth 2.1 (/.well-known/oauth-*).
+ * کلاس سنگین OAuth_Server (~68KB) تنها زمانی بارگذاری می‌شود که درخواست واقعاً به مسیر /.well-known/oauth-* برسد.
+ */
+function register_lazy_oauth_well_known_hooks(): void {
+	add_action(
+		'init',
+		static function (): void {
+			if ( function_exists( 'add_rewrite_rule' ) ) {
+				add_rewrite_rule(
+					'^\.well-known/oauth-protected-resource/wp-json/seo-mcp/v1/mcp/?$',
+					'index.php?wp_seo_mcp_well_known=oauth-protected-resource',
+					'top'
+				);
+				add_rewrite_rule(
+					'^\.well-known/oauth-authorization-server/wp-json/seo-mcp/v1/oauth/?$',
+					'index.php?wp_seo_mcp_well_known=oauth-authorization-server',
+					'top'
+				);
+				add_rewrite_rule(
+					'^\.well-known/oauth-protected-resource/?$',
+					'index.php?wp_seo_mcp_well_known=oauth-protected-resource',
+					'top'
+				);
+				add_rewrite_rule(
+					'^\.well-known/oauth-authorization-server/?$',
+					'index.php?wp_seo_mcp_well_known=oauth-authorization-server',
+					'top'
+				);
+			}
+		}
+	);
+
+	add_filter(
+		'query_vars',
+		static function ( array $vars ): array {
+			$vars[] = 'wp_seo_mcp_well_known';
+			return $vars;
+		}
+	);
+
+	add_action(
+		'parse_request',
+		static function ( $wp ): void {
+			$is_well_known = is_object( $wp ) && ! empty( $wp->query_vars['wp_seo_mcp_well_known'] );
+			if ( ! $is_well_known && ! empty( $_SERVER['REQUEST_URI'] ) ) {
+				$path = (string) wp_parse_url( (string) wp_unslash( $_SERVER['REQUEST_URI'] ), PHP_URL_PATH );
+				$path = rtrim( '/' . ltrim( $path, '/' ), '/' );
+				$is_well_known = in_array(
+					$path,
+					[
+						'/.well-known/oauth-protected-resource/wp-json/seo-mcp/v1/mcp',
+						'/.well-known/oauth-protected-resource',
+						'/.well-known/oauth-authorization-server/wp-json/seo-mcp/v1/oauth',
+						'/.well-known/oauth-authorization-server',
+					],
+					true
+				);
+			}
+
+			if ( ! $is_well_known ) {
+				return;
+			}
+
+			require_once WP_SEO_MCP_DIR . 'includes/security/class-auth.php';
+			require_once WP_SEO_MCP_DIR . 'includes/security/class-oauth-server.php';
+			( new Security\OAuth_Server() )->maybe_serve_well_known( $wp );
+		},
+		1
+	);
+}
+
+/**
  * راه‌اندازی سبک افزونه روی plugins_loaded با اولویت 20 برای به حداقل رساندن سربار فرانت‌اند.
  */
 function bootstrap(): void {
@@ -735,10 +807,8 @@ function bootstrap(): void {
 		1
 	);
 
-	// ثبت مسیرهای Discovery استاندارد OAuth 2.1 (/.well-known/oauth-*).
-	require_once WP_SEO_MCP_DIR . 'includes/security/class-auth.php';
-	require_once WP_SEO_MCP_DIR . 'includes/security/class-oauth-server.php';
-	( new Security\OAuth_Server() )->register_well_known_hooks();
+	// ثبت تنبل مسیرهای Discovery استاندارد OAuth 2.1 (/.well-known/oauth-*) بدون بارگذاری OAuth_Server در فرانت‌اند عادی.
+	register_lazy_oauth_well_known_hooks();
 
 	// پردازشگر تنبل صف ناهمگام وب‌هوک‌ها (WP-Cron و Cron خارجی).
 	add_action(

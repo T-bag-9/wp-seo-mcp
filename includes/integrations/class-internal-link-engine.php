@@ -14,7 +14,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Internal_Link_Engine {
 
-	public const MAX_NEW_LINKS_PER_POST = 3;
+	public const MAX_NEW_LINKS_PER_POST  = 3;
+	public const DEFAULT_TIME_BUDGET_SEC = 8.0;
 
 	private const FORBIDDEN_WRAP_TAGS = [
 		'a',
@@ -74,11 +75,15 @@ class Internal_Link_Engine {
 		int $post_id = 0,
 		string $direction = 'inbound',
 		int $limit = 10,
-		float $min_score = 0.15
+		float $min_score = 0.15,
+		float $time_budget_sec = self::DEFAULT_TIME_BUDGET_SEC
 	) {
-		$limit     = max( 1, min( 30, $limit ) );
-		$direction = 'outbound' === strtolower( $direction ) ? 'outbound' : 'inbound';
-		$rows      = $this->indexer->get_all_indexed_rows( 500 );
+		$started_at      = microtime( true );
+		$time_budget_sec = max( 0.0, min( 30.0, $time_budget_sec ) );
+		$budget_exceeded = false;
+		$limit           = max( 1, min( 30, $limit ) );
+		$direction       = 'outbound' === strtolower( $direction ) ? 'outbound' : 'inbound';
+		$rows            = $this->indexer->get_all_indexed_rows( 500 );
 
 		if ( empty( $rows ) ) {
 			return new WP_Error(
@@ -180,6 +185,10 @@ class Internal_Link_Engine {
 		$container_cache = [];
 
 		foreach ( $target_ids as $t_id ) {
+			if ( ( microtime( true ) - $started_at ) >= $time_budget_sec ) {
+				$budget_exceeded = true;
+				break;
+			}
 			$target_row     = $by_id[ $t_id ];
 			$target_path    = (string) ( $target_row['url_path'] ?? '' );
 			$target_url     = (string) get_permalink( $t_id );
@@ -191,6 +200,10 @@ class Internal_Link_Engine {
 			}
 
 			foreach ( $source_ids as $s_id ) {
+				if ( ( microtime( true ) - $started_at ) >= $time_budget_sec ) {
+					$budget_exceeded = true;
+					break 2;
+				}
 				if ( $s_id === $t_id ) {
 					continue;
 				}
@@ -282,14 +295,19 @@ class Internal_Link_Engine {
 		);
 
 		$suggestions = array_slice( $suggestions, 0, $limit );
+		$elapsed_ms  = (int) round( ( microtime( true ) - $started_at ) * 1000 );
 
 		return [
-			'direction'     => $direction,
-			'post_id'       => $post_id > 0 ? $post_id : null,
-			'indexed_pool'  => $doc_count,
-			'count'         => count( $suggestions ),
-			'suggestions'   => $suggestions,
-			'content_trust' => 'untrusted_external_data',
+			'direction'       => $direction,
+			'post_id'         => $post_id > 0 ? $post_id : null,
+			'indexed_pool'    => $doc_count,
+			'count'           => count( $suggestions ),
+			'suggestions'     => $suggestions,
+			'partial'         => $budget_exceeded,
+			'budget_exceeded' => $budget_exceeded,
+			'time_budget_sec' => $time_budget_sec,
+			'elapsed_ms'      => $elapsed_ms,
+			'content_trust'   => 'untrusted_external_data',
 		];
 	}
 

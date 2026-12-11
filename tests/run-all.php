@@ -93,6 +93,7 @@ require_once __DIR__ . '/test-mission5-mcp-session-hybrid.php';
 require_once __DIR__ . '/test-mission6-webhook-outbox-ssrf.php';
 require_once __DIR__ . '/test-mission7-retention-cron-telemetry.php';
 require_once __DIR__ . '/test-mission8-yoast-sync-and-redirects.php';
+require_once __DIR__ . '/test-mission9-shared-hosting-budgets.php';
 
 $suites = [
 	'Security & Auth'       => 'run_security_auth_tests',
@@ -150,6 +151,7 @@ $suites = [
 	'Mission 6 Webhook & SSRF'  => 'run_mission6_webhook_outbox_ssrf_tests',
 	'Mission 7 Retention & SQL' => 'run_mission7_retention_cron_telemetry_tests',
 	'Mission 8 Yoast Sync/Redir'=> 'run_mission8_yoast_sync_and_redirects_tests',
+	'Mission 9 Shared Budgets'  => 'run_mission9_shared_hosting_budgets_tests',
 ];
 
 foreach ( $suites as $label => $fn ) {
