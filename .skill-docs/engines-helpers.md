@@ -1,6 +1,6 @@
 # WP SEO MCP - Integrations, Engines & Helpers
 
-> Auto-generated on 2026-12-11 09:28:54 UTC (23 files).
+> Auto-generated on 2026-12-11 16:50:29 UTC (23 files).
 
 ## `includes/helpers/class-elementor-dom-helper.php` [SKELETON]
 
@@ -78,7 +78,7 @@ class AI_Bot_Telemetry {
     public function maybe_record_current_request(): void;
     /** ثبت تجمیعی روزانه در جدول {prefix}seo_mcp_bot_hits (قابل تست مستقیم در CLI). */
     public function record_hit(int $post_id, string $user_agent, string $referer = '', ?string $date = null): bool;
-    /** گزارش خلاصه تله‌متری ربات‌ها و ارجاعات AI در بازه زمانی مشخص. */
+    /** گزارش خلاصه تله‌متری ربات‌ها و ارجاعات AI در بازه زمانی مشخص (تجمیع مستقیم �... */
     public function get_summary(int $days = 30, int $limit = 20): array;
     /** پاکسازی رکوردهای قدیمی‌تر از بازه نگهداری. */
     public function purge_old_hits(int $retention_days = 90): int;
@@ -156,6 +156,8 @@ class Bulk_Job_Runner {
     public function get_status(string $batch_id, bool $include_results = true);
     public function list_jobs(int $limit = 20, string $status = ''): array;
     public function transition_job_status(string $batch_id, string $target_status);
+    /** پاکسازی خودکار Jobهای نهایی‌شده (completed / cancelled) قدیمی‌تر از بازه نگهداری. */
+    public function prune_old_jobs(int $retention_days = 30): int;
 }
 ```
 
@@ -173,6 +175,11 @@ class Client_Approval_Portal {
     public const RATE_LIMIT_WINDOW = 300;
     public const DEFAULT_TTL_HOURS = 72;
     public const MAX_TTL_HOURS = 168;
+    public const STATUS_PENDING = 'pending';
+    public const STATUS_CLAIMED = 'claimed';
+    public const STATUS_COMPLETED = 'completed';
+    public const STATUS_FAILED = 'failed';
+    public const LOCK_KEY = '_wp_seo_mcp_lock_approval_tokens';
     public function __construct(Audit_Logger $logger);
     public function register_routes(): void;
     /** صدور لینک تایید بدون نیاز به ورود به wp-admin با امضای HMAC-SHA256 مقید به یک batch_id. */
@@ -181,7 +188,7 @@ class Client_Approval_Portal {
     public function verify_token(string $token);
     /** نمایش پیش‌نمایش تغییرات صف برای کارفرما (HTML یا JSON). */
     public function handle_get(WP_REST_Request $request): WP_REST_Response;
-    /** اعمال تصمیم کارفرما (approve یا reject) و مصرف یک‌بارمصرف توکن. */
+    /** اعمال تصمیم کارفرما (approve یا reject) با ماشین حالت اتمیک pending -> claimed -> completed / failed. */
     public function handle_post(WP_REST_Request $request): WP_REST_Response;
 }
 ```
@@ -400,6 +407,7 @@ class Incident_Triage_Engine {
     public const STATE_WARNING = 'warning';
     public const STATE_RECOVERY = 'recovery';
     public const STATE_CRITICAL = 'critical';
+    public const DEFAULT_TIME_BUDGET_SEC = 8.0;
     public function __construct(Content_Decay_Engine $decay_engine, Audit_Logger $logger, ?Guard $guard = null, ?SEO_Adapter_Interface $adapter = null, ?GSC_Store $store = null, ?Content_Indexer $indexer = null, ?Tool_Rendered_Content $rendered_auditor = null);
     /** اجرای کامل تریاژ حادثه سئو برای کل سایت یا یک صفحه مشخص. */
     public function triage(array $args = []);
@@ -449,9 +457,10 @@ class IndexNow_Client {
 namespace WP_SEO_MCP\Integrations;
 class Internal_Link_Engine {
     public const MAX_NEW_LINKS_PER_POST = 3;
+    public const DEFAULT_TIME_BUDGET_SEC = 8.0;
     public function __construct(Content_Indexer $indexer);
     /** پیشنهاد لینک‌های داخلی هوشمند با امتیازدهی ترکیبی BM25 + تاکسونومی + نیاز ورو... */
-    public function suggest_opportunities(int $post_id = 0, string $direction = 'inbound', int $limit = 10, float $min_score = 0.15);
+    public function suggest_opportunities(int $post_id = 0, string $direction = 'inbound', int $limit = 10, float $min_score = 0.15, float $time_budget_sec = self::DEFAULT_TIME_BUDGET_SEC);
     /** ممیزی سلامت انکرتکست‌ها (شناسایی انکرهای عمومی و انکرهای تکراری بیش‌ازحد ... */
     public function audit_anchors(int $limit = 30): array;
     /** پیش‌نمایش امن درج لینک در یک بافت متنی بدون تغییر هیچ کاراکتر اضافه. */
@@ -565,20 +574,37 @@ namespace WP_SEO_MCP\Integrations;
 /** موتور وب‌هوک‌های امن و فدراسیون چندسایته (Agency Federation Webhook Dispatcher): */
 class Webhook_Dispatcher {
     public const OPTION_KEY = 'wp_seo_mcp_webhooks';
+    public const OUTBOX_OPTION_KEY = 'wp_seo_mcp_webhook_outbox';
+    public const OUTBOX_LOCK_KEY = '_wp_seo_mcp_lock_webhook_outbox';
+    public const CRON_HOOK = 'wp_seo_mcp_process_webhook_outbox';
     public const SITE_ID_OPTION_KEY = 'wp_seo_mcp_site_id';
     public const SECRET_VAULT_CONTEXT = 'webhook-v1';
     public const MAX_WEBHOOKS = 10;
+    public const MAX_OUTBOX_ITEMS = 100;
+    public const MAX_RETRY_ATTEMPTS = 3;
     public const MAX_CONSECUTIVE_FAILURES = 10;
     public const DEFAULT_TOLERANCE_SEC = 300;
+    public const OUTBOX_STATUS_PENDING = 'pending';
+    public const OUTBOX_STATUS_PROCESSING = 'processing';
+    public const OUTBOX_STATUS_SENT = 'sent';
+    public const OUTBOX_STATUS_FAILED = 'failed';
     public const ALLOWED_EVENTS = [ 'mutation.applied', 'mutation.staged', 'mutation.verification_mismatch', 'bulk.step_applied', 'anomaly.detected', 'health.sna...;
     /** شناسه یکتا و پایدار سایت برای فدراسیون چندسایته آژانس (بدون افشای داده حساس). */
     public static function get_site_id(): string;
     /** اتصال سبک به هوک‌های داخلی افزونه (فقط داخل boot_mcp_runtime، صفر سربار روی فرانت‌... */
     public function register_hooks(): void;
-    /** بازنشانی وضعیت ثبت هوک‌ها (فقط برای محیط تست CLI). */
+    /** بازنشانی وضعیت ثبت هوک‌ها و DNS Resolver سفارشی (فقط برای محیط تست CLI). */
     public static function reset_hooks_state(): void;
-    /** اعتبارسنجی امن URL مقصد وب‌هوک: اجبار HTTPS + مسدودسازی کامل SSRF و رنج‌های خصوصی... */
+    /** تزریق DNS Resolver سفارشی برای تست قطعی IPv6/Fail-Closed بدون وابستگی به شبکه. */
+    public static function set_dns_resolver(?callable $resolver): void;
+    /** اعتبارسنجی امن URL مقصد وب‌هوک: اجبار HTTPS + بررسی A/AAAA (IPv6) + رفتار Fail-Closed. */
     public static function is_safe_webhook_url(string $url): bool;
+    /** اعتبارسنجی عمومی ضد SSRF (قابل استفاده مشترک در Webhook_Dispatcher و Tool_Site_Health): */
+    public static function is_safe_public_url(string $url, bool $https_only = true, ?string $same_site_host = null): bool;
+    /** بررسی عمومی و غیرخصوصی بودن آدرس IP (پشتیبانی کامل از IPv4، IPv6 و IPv4-mapped IPv6). */
+    public static function is_safe_public_ip(string $ip): bool;
+    /** استخراج تمام IPهای A و AAAA برای یک دامنه (با پشتیبانی از Resolver تستی). */
+    public static function resolve_host_ips(string $host): array;
     /** ثبت یک وب‌هوک جدید با تولید کلید امضای تصادفی و ذخیره رمزنگاری‌شده در Secret_V... */
     public function register_webhook(string $url, array $events = [], string $label = '', string $agency_id = '');
     /** فهرست وب‌هوک‌های ثبت‌شده بدون افشای کلید یا پاکت رمزنگاری‌شده. */
@@ -586,6 +612,12 @@ class Webhook_Dispatcher {
     public function delete_webhook(string $webhook_id): bool;
     /** خلاصه سبک وضعیت وب‌هوک‌ها برای wp-seo://site/health-snapshot. */
     public function get_summary(): array;
+    /** آمار صف Outbox وب‌هوک‌ها. */
+    public function get_outbox_stats(): array;
+    /** ثبت ناهمگام رویداد در صف Outbox پایدار (wp_options) با کلید Idempotency و زمان‌بندی WP-Cron. */
+    public function enqueue_event(string $event, array $data, string $idempotency_key = ''): array;
+    /** پردازشگر صف Outbox (قابل اجرا توسط WP-Cron یا Cron خارجی با بودجه زمانی ۶ ثانیه‌ای و ... */
+    public function process_outbox(int $batch_limit = 10, float $time_budget_sec = 6.0, ?int $now_override = null): array;
     /** ارسال تست امضاشده (webhook.test) برای بررسی اتصال و اعتبارسنجی HMAC در سمت Agency Hub. */
     public function send_test_ping(string $webhook_id);
     /** ارسال یک رویداد امضاشده با HMAC-SHA256 به تمام وب‌هوک‌های فعالِ مشترک (یا یک وب�... */
