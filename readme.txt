@@ -25,6 +25,7 @@ Key capabilities:
 * WordPress 6.0 or higher
 * PHP 8.3 or higher (tested against PHP 8.3, 8.4, and 8.5; forward-compatibility tested on PHP 8.6)
 * HTTPS enabled for non-local MCP and OAuth 2.1 connections
+* WordPress Multisite: Supported via per-site activation only (Network Activation is intentionally blocked to enforce per-site credential, OAuth, GSC, and database table isolation)
 
 == Changelog ==
 
