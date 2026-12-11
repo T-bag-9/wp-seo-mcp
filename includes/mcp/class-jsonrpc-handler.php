@@ -34,10 +34,49 @@ class JsonRpc_Handler {
 
 	private bool $client_supports_ui = false;
 
+	/** @var array<string, mixed>|null */
+	private ?array $active_session = null;
+
 	public function __construct( Tool_Registry $registry, ?Auth $auth = null, ?MCP_Resources $resources = null ) {
 		$this->registry  = $registry;
 		$this->auth      = $auth;
 		$this->resources = $resources;
+	}
+
+	/**
+	 * Configure session context for the current request (hybrid Stateful + Stateless support).
+	 *
+	 * @param array<string, mixed>|null $session_state
+	 */
+	public function set_session_context( string $session_id, ?array $session_state ): void {
+		$clean_id = trim( $session_id );
+		if ( '' === $clean_id || ! is_array( $session_state ) ) {
+			$this->active_session              = null;
+			$this->client_supports_elicitation = false;
+			$this->client_supports_ui          = false;
+			return;
+		}
+
+		$this->active_session              = $session_state;
+		$this->client_supports_elicitation = ! empty( $session_state['supports_elicitation'] );
+		$this->client_supports_ui          = ! empty( $session_state['supports_ui'] );
+	}
+
+	/**
+	 * @return array<string, mixed>|null
+	 */
+	public function get_active_session(): ?array {
+		return $this->active_session;
+	}
+
+	/**
+	 * @return array<string, mixed>
+	 */
+	public function get_negotiated_capabilities_snapshot(): array {
+		return [
+			'supports_elicitation' => $this->client_supports_elicitation,
+			'supports_ui'          => $this->client_supports_ui,
+		];
 	}
 
 	/**
