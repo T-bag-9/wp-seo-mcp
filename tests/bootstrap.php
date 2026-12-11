@@ -904,6 +904,7 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 		}
 
 		public function query( string $query ) {
+			$this->queries_log[] = $query;
 			if ( preg_match( "/UPDATE\s+([a-zA-Z0-9_]+)\s+SET\s+status\s*=\s*'([^']+)',\s*locked_at\s*=\s*'([^']+)'\s+WHERE\s+id\s*=\s*(\d+)\s+AND\s*\(\s*status\s*=\s*'([^']+)'\s+OR\s*\(\s*status\s*=\s*'([^']+)'\s+AND\s+locked_at\s+IS\s+NOT\s+NULL\s+AND\s+locked_at\s*<=\s*'([^']+)'\s*\)\s*\)/is", $query, $m ) ) {
 				$table        = $m[1];
 				$lock_status  = stripslashes( $m[2] );
@@ -1214,6 +1215,46 @@ function apply_filters( string $hook, $val, ...$args ) {
 }
 function register_activation_hook( string $file, $cb ): void {}
 function register_deactivation_hook( string $file, $cb ): void {}
+function is_multisite(): bool {
+	return ! empty( $GLOBALS['wp_test_is_multisite'] );
+}
+function plugin_basename( string $file ): string {
+	return 'wp-seo-mcp/' . basename( $file );
+}
+function deactivate_plugins( $plugins, bool $silent = false, ?bool $network_wide = null ): void {
+	$GLOBALS['wp_test_deactivated_plugins'][] = [
+		'plugins'      => $plugins,
+		'silent'       => $silent,
+		'network_wide' => $network_wide,
+	];
+}
+function is_plugin_active_for_network( string $plugin ): bool {
+	return ! empty( $GLOBALS['wp_test_network_active_plugins'][ $plugin ] );
+}
+function get_site_option( string $option, $default = false ) {
+	return array_key_exists( $option, $GLOBALS['wp_test_site_options'] ?? [] ) ? $GLOBALS['wp_test_site_options'][ $option ] : $default;
+}
+function get_sites( array $args = [] ): array {
+	return array_values( (array) ( $GLOBALS['wp_test_multisite_ids'] ?? [ 1 ] ) );
+}
+function switch_to_blog( int $blog_id ): bool {
+	$GLOBALS['wp_test_blog_stack'][]   = $GLOBALS['wp_test_current_blog_id'] ?? 1;
+	$GLOBALS['wp_test_current_blog_id'] = $blog_id;
+	$GLOBALS['wp_test_switched_blogs'][] = $blog_id;
+	return true;
+}
+function restore_current_blog(): bool {
+	$prev = array_pop( $GLOBALS['wp_test_blog_stack'] );
+	$GLOBALS['wp_test_current_blog_id'] = is_int( $prev ) ? $prev : 1;
+	return true;
+}
+function wp_clear_scheduled_hook( string $hook, array $args = [] ): int {
+	$GLOBALS['wp_test_cleared_cron_hooks'][] = [
+		'blog_id' => $GLOBALS['wp_test_current_blog_id'] ?? 1,
+		'hook'    => $hook,
+	];
+	return 1;
+}
 function register_rest_route( string $ns, string $route, array $args ): void {}
 function dbDelta( $sql ): array {
 	$GLOBALS['wpdb']->last_ddl[] = (string) $sql;
@@ -1595,6 +1636,15 @@ $GLOBALS['wp_test_locale']          = 'en_US';
 	$GLOBALS['wp_test_gsc_index_cols']       = [];
 	$GLOBALS['wp_test_filters']              = [];
 	$GLOBALS['wp_test_php_version']          = null;
+	$GLOBALS['wp_test_is_multisite']         = false;
+	$GLOBALS['wp_test_network_active_plugins'] = [];
+	$GLOBALS['wp_test_site_options']         = [];
+	$GLOBALS['wp_test_deactivated_plugins']  = [];
+	$GLOBALS['wp_test_multisite_ids']        = [ 1 ];
+	$GLOBALS['wp_test_current_blog_id']      = 1;
+	$GLOBALS['wp_test_blog_stack']           = [];
+	$GLOBALS['wp_test_switched_blogs']       = [];
+	$GLOBALS['wp_test_cleared_cron_hooks']   = [];
 	$_SERVER['HTTP_X_FORWARDED_PROTO']      = '';
 	$_SERVER['HTTP_X_FORWARDED_FOR']        = '';
 	$_SERVER['REMOTE_ADDR']                 = '127.0.0.1';

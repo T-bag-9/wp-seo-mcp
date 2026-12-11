@@ -25,6 +25,7 @@ define( 'WP_SEO_MCP_FILE', __FILE__ );
 define( 'WP_SEO_MCP_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WP_SEO_MCP_OPTION_KEY', 'wp_seo_mcp_settings' );
 define( 'WP_SEO_MCP_RETENTION_CRON_HOOK', 'wp_seo_mcp_daily_retention' );
+define( 'WP_SEO_MCP_MULTISITE_POLICY', 'per_site_only' );
 
 /**
  * تنظیمات پیش‌فرض افزونه (حالت امن Read-Only و غیرفعال در شروع).
@@ -101,9 +102,42 @@ function render_php_version_notice(): void {
 }
 
 /**
+ * بررسی اینکه آیا افزونه در حالت Multisite به‌صورت Network-Wide فعال شده است یا خیر.
+ * سیاست رسمی WP SEO MCP: فعال‌سازی فقط به‌صورت مجزا برای هر سایت (per_site_only) مجاز است.
+ */
+function is_plugin_network_activated(): bool {
+	if ( ! function_exists( 'is_multisite' ) || ! is_multisite() ) {
+		return false;
+	}
+
+	$basename = function_exists( 'plugin_basename' ) ? plugin_basename( WP_SEO_MCP_FILE ) : 'wp-seo-mcp/wp-seo-mcp.php';
+
+	if ( function_exists( 'is_plugin_active_for_network' ) ) {
+		return (bool) is_plugin_active_for_network( $basename );
+	}
+
+	if ( function_exists( 'get_site_option' ) ) {
+		$network_plugins = get_site_option( 'active_sitewide_plugins', [] );
+		return is_array( $network_plugins ) && isset( $network_plugins[ $basename ] );
+	}
+
+	return false;
+}
+
+/**
+ * نمایش هشدار مدیریتی هنگام فعال‌سازی اشتباه Network-Wide در WordPress Multisite.
+ */
+function render_multisite_policy_notice(): void {
+	if ( function_exists( 'current_user_can' ) && ! current_user_can( 'manage_network_plugins' ) && ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	echo '<div class="notice notice-error"><p><strong>WP SEO MCP</strong> does not support Network Activation on WordPress Multisite. Please deactivate it in Network Admin and activate it individually on each site to preserve per-site OAuth, GSC, and database table isolation.</p></div>';
+}
+
+/**
  * هوک فعال‌سازی: ایجاد جدول لاگ/Rollback و ذخیره تنظیمات اولیه.
  */
-function activate_plugin(): void {
+function activate_plugin( bool $network_wide = false ): void {
 	if ( ! is_php_version_supported() ) {
 		if ( function_exists( 'deactivate_plugins' ) && function_exists( 'plugin_basename' ) ) {
 			deactivate_plugins( plugin_basename( __FILE__ ) );
@@ -116,6 +150,20 @@ function activate_plugin(): void {
 					esc_html( PHP_VERSION )
 				),
 				'Plugin Activation Error',
+				[ 'back_link' => true ]
+			);
+		}
+		return;
+	}
+
+	if ( $network_wide && function_exists( 'is_multisite' ) && is_multisite() ) {
+		if ( function_exists( 'deactivate_plugins' ) && function_exists( 'plugin_basename' ) ) {
+			deactivate_plugins( plugin_basename( __FILE__ ), true, true );
+		}
+		if ( function_exists( 'wp_die' ) && ( ! defined( 'WP_SEO_MCP_TEST_MODE' ) || ! WP_SEO_MCP_TEST_MODE ) ) {
+			wp_die(
+				'WP SEO MCP must be activated per-site rather than Network Activated on WordPress Multisite to preserve tenant isolation for OAuth credentials, GSC service accounts, and per-site SEO tables.',
+				'Network Activation Not Supported',
 				[ 'back_link' => true ]
 			);
 		}
@@ -314,13 +362,38 @@ function schedule_retention_cron(): void {
 }
 
 /**
- * هوک غیرفعال‌سازی: پاکسازی تمام کرون‌های زمان‌بندی‌شده افزونه.
+ * هوک غیرفعال‌سازی: پاکسازی تمام کرون‌های زمان‌بندی‌شده افزونه (تک‌سایته یا روی تمام زیرسایت‌ها).
  */
-function deactivate_plugin(): void {
-	if ( function_exists( 'wp_clear_scheduled_hook' ) ) {
-		wp_clear_scheduled_hook( WP_SEO_MCP_RETENTION_CRON_HOOK );
-		wp_clear_scheduled_hook( 'wp_seo_mcp_process_webhook_outbox' );
+function deactivate_plugin( bool $network_wide = false ): void {
+	$clear_hooks = static function (): void {
+		if ( function_exists( 'wp_clear_scheduled_hook' ) ) {
+			wp_clear_scheduled_hook( WP_SEO_MCP_RETENTION_CRON_HOOK );
+			wp_clear_scheduled_hook( 'wp_seo_mcp_process_webhook_outbox' );
+		}
+	};
+
+	if (
+		$network_wide
+		&& function_exists( 'is_multisite' ) && is_multisite()
+		&& function_exists( 'get_sites' )
+		&& function_exists( 'switch_to_blog' )
+		&& function_exists( 'restore_current_blog' )
+	) {
+		$site_ids = get_sites( [ 'fields' => 'ids', 'number' => 0 ] );
+		if ( is_array( $site_ids ) ) {
+			foreach ( $site_ids as $blog_id ) {
+				switch_to_blog( (int) $blog_id );
+				try {
+					$clear_hooks();
+				} finally {
+					restore_current_blog();
+				}
+			}
+			return;
+		}
 	}
+
+	$clear_hooks();
 }
 if ( function_exists( 'register_deactivation_hook' ) ) {
 	register_deactivation_hook( __FILE__, __NAMESPACE__ . '\\deactivate_plugin' );
@@ -678,6 +751,12 @@ function boot_mcp_runtime( bool $force_fresh = false ): array {
 function bootstrap(): void {
 	if ( ! is_php_version_supported() ) {
 		add_action( 'admin_notices', __NAMESPACE__ . '\\render_php_version_notice' );
+		return;
+	}
+
+	if ( is_plugin_network_activated() ) {
+		add_action( 'network_admin_notices', __NAMESPACE__ . '\\render_multisite_policy_notice' );
+		add_action( 'admin_notices', __NAMESPACE__ . '\\render_multisite_policy_notice' );
 		return;
 	}
 
