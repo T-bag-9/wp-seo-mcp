@@ -272,48 +272,30 @@ class Tool_Internal_Links_Manager {
 			];
 		}
 
-		if ( function_exists( 'wp_save_post_revision' ) ) {
-			wp_save_post_revision( $source_post_id );
-		}
-
-		$written = Internal_Link_Engine::write_container_html(
-			$source_post_id,
-			(string) $preview['location_type'],
-			(string) $preview['location_id'],
-			(string) $preview['new_html']
-		);
-		if ( is_wp_error( $written ) ) {
-			return $written;
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'manage_internal_links',
 			$source_post_id,
 			'link:insert',
 			$old_json,
 			$new_json,
-			Audit_Logger::STATUS_APPLIED,
 			[
 				'risk_level'    => Guard::RISK_MEDIUM,
 				'snapshot_hash' => $snapshot_hash,
 			]
 		);
-
-		if ( null !== $this->indexer ) {
-			$fresh_post = get_post( $source_post_id );
-			if ( $fresh_post instanceof WP_Post && 'publish' === $fresh_post->post_status ) {
-				$this->indexer->index_post( $fresh_post, true );
-			}
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
 		}
 
 		return [
 			'status'         => 'applied',
-			'log_id'         => $log_id,
+			'log_id'         => $exec['log_id'],
 			'source_post_id' => $source_post_id,
 			'location_type'  => $preview['location_type'],
 			'location_id'    => $preview['location_id'],
 			'target_url'     => $preview['target_url'],
 			'anchor_text'    => $preview['anchor_text'],
+			'verification'   => $exec['verification'],
 		];
 	}
 

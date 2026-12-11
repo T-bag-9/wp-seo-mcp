@@ -397,26 +397,25 @@ class Tool_Schema_Graph {
 			];
 		}
 
-		if ( ! Schema_Runtime::save_overrides( $post_id, $new_overrides ) ) {
-			return new WP_Error( 'mcp_schema_save_failed', 'Failed to save schema overrides.' );
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'manage_schema_graph',
 			$post_id,
 			'schema:override',
 			$old_json,
 			$new_json,
-			\WP_SEO_MCP\Security\Audit_Logger::STATUS_APPLIED,
 			[ 'risk_level' => $risk ]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
 		return [
-			'post_id'   => $post_id,
-			'status'    => 'applied',
-			'risk'      => $risk,
-			'log_id'    => $log_id,
-			'overrides' => $new_overrides,
+			'post_id'      => $post_id,
+			'status'       => 'applied',
+			'risk'         => $risk,
+			'log_id'       => $exec['log_id'],
+			'overrides'    => $new_overrides,
+			'verification' => $exec['verification'],
 		];
 	}
 

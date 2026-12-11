@@ -144,11 +144,11 @@ function run_wave10b_verification_regression_tests(): void {
 	test_assert_same( 'mismatch', $corrupt_res['changes'][0]['verification']['status'] ?? '', '10B.11: Verification status reports mismatch on silent overwrite' );
 	test_assert_same( 'CORRUPTED_BY_CACHE_OR_HOOK', $corrupt_res['changes'][0]['verification']['actual'] ?? '', '10B.12: Verification reports actual persisted value' );
 
-	// Strict verify mode on apply_staged aborts on mismatch and keeps log pending
+	// Strict verify mode on apply_staged aborts on mismatch and marks apply_mismatch (never silently resets to pending)
 	$pending_corrupt_id = $corrupt_logger->record( 'update_seo_metadata', 10201, 'seo:description', '', 'Expected Meta Description', Audit_Logger::STATUS_PENDING );
 	$strict_err         = $corrupt_logger->apply_staged( $pending_corrupt_id, true );
 	test_assert_error_code( 'mcp_write_verification_failed', $strict_err, '10B.13: apply_staged(strict_verify=true) returns mcp_write_verification_failed on mismatch' );
-	test_assert_same( Audit_Logger::STATUS_PENDING, $corrupt_logger->get_log( $pending_corrupt_id )['status'] ?? '', '10B.14: Failed strict verification releases lock back to pending' );
+	test_assert_same( Audit_Logger::STATUS_APPLY_MISMATCH, $corrupt_logger->get_log( $pending_corrupt_id )['status'] ?? '', '10B.14: Failed strict verification persists apply_mismatch for human review' );
 
 	// Bulk staged apply collects verification_warnings_count
 	$pending_bulk_id = $corrupt_logger->record( 'update_seo_metadata', 10201, 'seo:focus_keyword', '', 'کلاس زبان', Audit_Logger::STATUS_PENDING );

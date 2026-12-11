@@ -157,33 +157,25 @@ class Tool_Update_Meta {
 					'new_value' => $new_value,
 				];
 			} else {
-				$saved = $this->adapter->update_field( $post->ID, $field, $new_value );
-				if ( ! $saved ) {
-					return new WP_Error(
-						'mcp_meta_save_failed',
-						sprintf( 'Failed to save SEO field "%s".', $field )
-					);
-				}
-
-				$verification = $this->logger->verify_mutation( $post->ID, $field_key, $new_value );
-
-				$log_id = $this->logger->record(
+				$exec = $this->logger->execute_live_mutation(
 					'update_seo_metadata',
 					$post->ID,
 					$field_key,
 					$old_value,
 					$new_value,
-					Audit_Logger::STATUS_APPLIED,
 					[ 'risk_level' => Guard::RISK_LOW ]
 				);
+				if ( is_wp_error( $exec ) ) {
+					return $exec;
+				}
 
 				$changes[] = [
 					'field'        => $field,
 					'status'       => 'applied',
-					'log_id'       => $log_id,
-					'old_value'    => $old_value,
+					'log_id'       => $exec['log_id'],
+					'old_value'    => $exec['latest_old'],
 					'new_value'    => $new_value,
-					'verification' => $verification,
+					'verification' => $exec['verification'],
 				];
 			}
 		}

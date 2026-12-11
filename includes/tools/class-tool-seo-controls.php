@@ -329,28 +329,24 @@ class Tool_SEO_Controls {
 			];
 		}
 
-		if ( ! $this->logger->write_social_control( $post->ID, $new_subset ) ) {
-			return new WP_Error( 'mcp_social_save_failed', 'Failed to update social metadata.' );
-		}
-
-		$verification = $this->logger->verify_mutation( $post->ID, 'control:social', $new_json );
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'manage_seo_controls',
 			$post->ID,
 			'control:social',
 			$old_json,
-			$new_json,
-			Audit_Logger::STATUS_APPLIED
+			$new_json
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
 		return [
 			'post_id'      => $post->ID,
 			'status'       => 'applied',
-			'log_id'       => $log_id,
+			'log_id'       => $exec['log_id'],
 			'old_value'    => $old_subset,
 			'new_value'    => $new_subset,
-			'verification' => $verification,
+			'verification' => $exec['verification'],
 		];
 	}
 
@@ -403,28 +399,24 @@ class Tool_SEO_Controls {
 			];
 		}
 
-		if ( ! $this->logger->write_featured_image_control( $post->ID, $new_id ) ) {
-			return new WP_Error( 'mcp_featured_image_save_failed', 'Failed to set featured image.' );
-		}
-
-		$verification = $this->logger->verify_mutation( $post->ID, 'control:featured_image', $new_id );
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'manage_seo_controls',
 			$post->ID,
 			'control:featured_image',
 			$old_id,
-			$new_id,
-			Audit_Logger::STATUS_APPLIED
+			$new_id
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
 		return [
 			'post_id'      => $post->ID,
 			'status'       => 'applied',
-			'log_id'       => $log_id,
-			'old_value'    => $old_id,
+			'log_id'       => $exec['log_id'],
+			'old_value'    => $exec['latest_old'],
 			'new_value'    => $new_id,
-			'verification' => $verification,
+			'verification' => $exec['verification'],
 		];
 	}
 
@@ -536,31 +528,27 @@ class Tool_SEO_Controls {
 			];
 		}
 
-		if ( ! $this->logger->write_taxonomy_seo( $term_id, $new_payload ) ) {
-			return new WP_Error( 'mcp_taxonomy_save_failed', 'Failed to update taxonomy SEO settings.' );
-		}
-
-		$verification = $this->logger->verify_mutation( $term_id, 'term:seo', $new_json );
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'manage_seo_controls',
 			$term_id,
 			'term:seo',
 			$old_json,
 			$new_json,
-			Audit_Logger::STATUS_APPLIED,
 			[ 'risk_level' => $risk ]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
 		return [
 			'term_id'      => $term_id,
 			'taxonomy'     => $taxonomy,
 			'status'       => 'applied',
 			'risk'         => $risk,
-			'log_id'       => $log_id,
+			'log_id'       => $exec['log_id'],
 			'old_value'    => $old_payload,
 			'new_value'    => $new_payload,
-			'verification' => $verification,
+			'verification' => $exec['verification'],
 		];
 	}
 
