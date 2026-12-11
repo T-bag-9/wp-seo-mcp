@@ -293,33 +293,27 @@ class Tool_Elementor_Text {
 			];
 		}
 
-		if ( function_exists( 'wp_save_post_revision' ) ) {
-			wp_save_post_revision( $post->ID );
-		}
-
-		$saved = $this->logger->update_elementor_widget_text( $post->ID, $new_payload );
-		if ( ! $saved ) {
-			return new WP_Error( 'mcp_elementor_save_failed', 'Failed to safely update Elementor widget text.' );
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'edit_elementor_text',
 			$post->ID,
 			'elementor:widget',
 			$old_json,
 			$new_json,
-			Audit_Logger::STATUS_APPLIED,
 			[ 'risk_level' => Guard::RISK_MEDIUM ]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
 		return [
-			'post_id'     => $post->ID,
-			'widget_id'   => $widget_id,
-			'widget_type' => $widget_type,
-			'status'      => 'applied',
-			'log_id'      => $log_id,
-			'old_value'   => $old_payload,
-			'new_value'   => $new_payload,
+			'post_id'      => $post->ID,
+			'widget_id'    => $widget_id,
+			'widget_type'  => $widget_type,
+			'status'       => 'applied',
+			'log_id'       => $exec['log_id'],
+			'old_value'    => $old_payload,
+			'new_value'    => $new_payload,
+			'verification' => $exec['verification'],
 		];
 	}
 
@@ -421,33 +415,27 @@ class Tool_Elementor_Text {
 			];
 		}
 
-		if ( function_exists( 'wp_save_post_revision' ) ) {
-			wp_save_post_revision( $post->ID );
-		}
-
-		$saved = $this->logger->update_elementor_widget_link( $post->ID, $new_payload );
-		if ( ! $saved ) {
-			return new WP_Error( 'mcp_elementor_save_failed', 'Failed to safely update Elementor widget link.' );
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'edit_elementor_text',
 			$post->ID,
 			'elementor:link',
 			$old_json,
 			$new_json,
-			Audit_Logger::STATUS_APPLIED,
 			[ 'risk_level' => Guard::RISK_MEDIUM ]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
 		return [
-			'post_id'     => $post->ID,
-			'widget_id'   => $widget_id,
-			'widget_type' => $widget_type,
-			'status'      => 'applied',
-			'log_id'      => $log_id,
-			'old_value'   => $old_payload,
-			'new_value'   => $new_payload,
+			'post_id'      => $post->ID,
+			'widget_id'    => $widget_id,
+			'widget_type'  => $widget_type,
+			'status'       => 'applied',
+			'log_id'       => $exec['log_id'],
+			'old_value'    => $old_payload,
+			'new_value'    => $new_payload,
+			'verification' => $exec['verification'],
 		];
 	}
 
@@ -613,36 +601,27 @@ class Tool_Elementor_Text {
 			];
 		}
 
-		if ( function_exists( 'wp_save_post_revision' ) ) {
-			wp_save_post_revision( $post->ID );
-		}
-
-		$saved = Elementor_V2_Service::apply_atomic_widget_update( $post->ID, $new_payload );
-		if ( is_wp_error( $saved ) ) {
-			return $saved;
-		}
-		if ( ! $saved ) {
-			return new WP_Error( 'mcp_elementor_save_failed', 'Failed to safely update Atomic V4 widget.' );
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'edit_elementor_text',
 			$post->ID,
 			'elementor:atomic',
 			$old_json,
 			$new_json,
-			Audit_Logger::STATUS_APPLIED,
 			[ 'risk_level' => Guard::RISK_MEDIUM ]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
 		return [
-			'post_id'     => $post->ID,
-			'widget_id'   => $widget_id,
-			'widget_type' => $widget_type,
-			'status'      => 'applied',
-			'log_id'      => $log_id,
-			'old_value'   => $old_payload,
-			'new_value'   => $new_payload,
+			'post_id'      => $post->ID,
+			'widget_id'    => $widget_id,
+			'widget_type'  => $widget_type,
+			'status'       => 'applied',
+			'log_id'       => $exec['log_id'],
+			'old_value'    => $old_payload,
+			'new_value'    => $new_payload,
+			'verification' => $exec['verification'],
 		];
 	}
 
@@ -717,26 +696,21 @@ class Tool_Elementor_Text {
 			return $inspect;
 		}
 
-		if ( function_exists( 'wp_save_post_revision' ) ) {
-			wp_save_post_revision( $post->ID );
-		}
-
-		if ( ! Elementor_V2_Service::apply_alt_sync( $post->ID, $apply_items ) ) {
-			return new WP_Error( 'mcp_elementor_save_failed', 'Failed to sync Elementor image alt texts.' );
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'edit_elementor_text',
 			$post->ID,
 			'elementor:alt_sync',
 			$old_json,
 			$new_json,
-			Audit_Logger::STATUS_APPLIED,
 			[ 'risk_level' => Guard::RISK_LOW ]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
-		$inspect['status'] = 'applied';
-		$inspect['log_id'] = $log_id;
+		$inspect['status']       = 'applied';
+		$inspect['log_id']       = $exec['log_id'];
+		$inspect['verification'] = $exec['verification'];
 		return $inspect;
 	}
 

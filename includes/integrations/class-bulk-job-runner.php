@@ -656,16 +656,12 @@ class Bulk_Job_Runner {
 				);
 				$changes[] = [ 'field' => $field, 'status' => 'staged_for_approval' ];
 			} else {
-				if ( ! $this->adapter->update_field( $post->ID, $field, $new_val ) ) {
-					return [ 'outcome' => 'error', 'post_id' => $post->ID, 'code' => 'mcp_meta_save_failed', 'message' => sprintf( 'Failed to save %s.', $field ) ];
-				}
-				$log_ids[] = $this->logger->record(
+				$exec = $this->logger->execute_live_mutation(
 					'manage_bulk_operations',
 					$post->ID,
 					$field_key,
 					$old_val,
 					$new_val,
-					Audit_Logger::STATUS_APPLIED,
 					[
 						'risk_level'      => Guard::RISK_LOW,
 						'batch_id'        => $batch_id,
@@ -673,7 +669,11 @@ class Bulk_Job_Runner {
 						'idempotency_key' => $idem_for_row,
 					]
 				);
-				$changes[] = [ 'field' => $field, 'status' => 'applied' ];
+				if ( is_wp_error( $exec ) ) {
+					return [ 'outcome' => 'error', 'post_id' => $post->ID, 'code' => $exec->get_error_code(), 'message' => $exec->get_error_message() ];
+				}
+				$log_ids[] = $exec['log_id'];
+				$changes[] = [ 'field' => $field, 'status' => 'applied', 'verification' => $exec['verification'] ];
 			}
 		}
 
@@ -737,17 +737,12 @@ class Bulk_Job_Runner {
 			return [ 'outcome' => 'staged', 'attachment_id' => $post->ID, 'log_id' => $log_id ];
 		}
 
-		if ( false === update_post_meta( $post->ID, '_wp_attachment_image_alt', wp_slash( $new_alt ) ) ) {
-			return [ 'outcome' => 'error', 'attachment_id' => $post->ID, 'code' => 'mcp_alt_save_failed', 'message' => 'Failed to update media alt.' ];
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'manage_bulk_operations',
 			$post->ID,
 			'media:alt',
 			$old_alt,
 			$new_alt,
-			Audit_Logger::STATUS_APPLIED,
 			[
 				'risk_level'      => Guard::RISK_LOW,
 				'batch_id'        => $batch_id,
@@ -755,8 +750,11 @@ class Bulk_Job_Runner {
 				'idempotency_key' => $item_idem_key,
 			]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return [ 'outcome' => 'error', 'attachment_id' => $post->ID, 'code' => $exec->get_error_code(), 'message' => $exec->get_error_message() ];
+		}
 
-		return [ 'outcome' => 'applied', 'attachment_id' => $post->ID, 'log_id' => $log_id ];
+		return [ 'outcome' => 'applied', 'attachment_id' => $post->ID, 'log_id' => $exec['log_id'], 'verification' => $exec['verification'] ];
 	}
 
 	private function exec_bulk_alt_sync_item( array $item, string $batch_id, bool $dry_run, string $item_idem_key = '' ): array {
@@ -821,20 +819,12 @@ class Bulk_Job_Runner {
 				return [ 'outcome' => 'staged', 'post_id' => $post->ID, 'editor' => 'elementor', 'log_id' => $log_id, 'sync_count' => count( $apply_items ) ];
 			}
 
-			if ( function_exists( 'wp_save_post_revision' ) ) {
-				wp_save_post_revision( $post->ID );
-			}
-			if ( ! Elementor_V2_Service::apply_alt_sync( $post->ID, $apply_items ) ) {
-				return [ 'outcome' => 'error', 'post_id' => $post->ID, 'code' => 'mcp_alt_sync_failed', 'message' => 'Failed to sync Elementor image alts.' ];
-			}
-
-			$log_id = $this->logger->record(
+			$exec = $this->logger->execute_live_mutation(
 				'manage_bulk_operations',
 				$post->ID,
 				'elementor:alt_sync',
 				$old_json,
 				$new_json,
-				Audit_Logger::STATUS_APPLIED,
 				[
 					'risk_level'      => Guard::RISK_LOW,
 					'batch_id'        => $batch_id,
@@ -842,7 +832,10 @@ class Bulk_Job_Runner {
 					'idempotency_key' => $item_idem_key,
 				]
 			);
-			return [ 'outcome' => 'applied', 'post_id' => $post->ID, 'editor' => 'elementor', 'log_id' => $log_id, 'sync_count' => count( $apply_items ) ];
+			if ( is_wp_error( $exec ) ) {
+				return [ 'outcome' => 'error', 'post_id' => $post->ID, 'code' => $exec->get_error_code(), 'message' => $exec->get_error_message() ];
+			}
+			return [ 'outcome' => 'applied', 'post_id' => $post->ID, 'editor' => 'elementor', 'log_id' => $exec['log_id'], 'sync_count' => count( $apply_items ), 'verification' => $exec['verification'] ];
 		}
 
 		// ۲. مسیر گوتنبرگ — هماهنگ با قرارداد Audit_Logger: [['block_path', 'alt']]
@@ -890,21 +883,12 @@ class Bulk_Job_Runner {
 				return [ 'outcome' => 'staged', 'post_id' => $post->ID, 'editor' => 'gutenberg', 'log_id' => $log_id, 'sync_count' => count( $new_items ) ];
 			}
 
-			if ( function_exists( 'wp_save_post_revision' ) ) {
-				wp_save_post_revision( $post->ID );
-			}
-			$ok = Gutenberg_Service::apply_alt_sync( $post->ID, $new_items );
-			if ( is_wp_error( $ok ) || ! $ok ) {
-				return [ 'outcome' => 'error', 'post_id' => $post->ID, 'code' => 'mcp_alt_sync_failed', 'message' => 'Failed to sync Gutenberg image alts.' ];
-			}
-
-			$log_id = $this->logger->record(
+			$exec = $this->logger->execute_live_mutation(
 				'manage_bulk_operations',
 				$post->ID,
 				'gutenberg:alt_sync',
 				$old_json,
 				$new_json,
-				Audit_Logger::STATUS_APPLIED,
 				[
 					'risk_level'      => Guard::RISK_LOW,
 					'batch_id'        => $batch_id,
@@ -912,7 +896,10 @@ class Bulk_Job_Runner {
 					'idempotency_key' => $item_idem_key,
 				]
 			);
-			return [ 'outcome' => 'applied', 'post_id' => $post->ID, 'editor' => 'gutenberg', 'log_id' => $log_id, 'sync_count' => count( $new_items ) ];
+			if ( is_wp_error( $exec ) ) {
+				return [ 'outcome' => 'error', 'post_id' => $post->ID, 'code' => $exec->get_error_code(), 'message' => $exec->get_error_message() ];
+			}
+			return [ 'outcome' => 'applied', 'post_id' => $post->ID, 'editor' => 'gutenberg', 'log_id' => $exec['log_id'], 'sync_count' => count( $new_items ), 'verification' => $exec['verification'] ];
 		}
 
 		return [ 'outcome' => 'skipped', 'post_id' => $post->ID, 'reason' => 'no_supported_builder' ];
@@ -1014,22 +1001,20 @@ class Bulk_Job_Runner {
 			return [ 'outcome' => 'staged', 'source_uri' => $payload['source_uri'], 'log_id' => $log_id ];
 		}
 
-		$ref = $this->redirect_adapter->insert_redirect( $payload );
-		if ( is_wp_error( $ref ) ) {
-			return [ 'outcome' => 'error', 'source_uri' => $payload['source_uri'], 'code' => $ref->get_error_code(), 'message' => $ref->get_error_message() ];
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'manage_bulk_operations',
 			0,
 			'redirect:create',
-			(string) $ref,
+			'',
 			$encoded,
-			Audit_Logger::STATUS_APPLIED,
 			[ 'risk_level' => Guard::RISK_MEDIUM, 'batch_id' => $batch_id, 'idempotency_key' => $item_idem_key ]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return [ 'outcome' => 'error', 'source_uri' => $payload['source_uri'], 'code' => $exec->get_error_code(), 'message' => $exec->get_error_message() ];
+		}
 
-		return [ 'outcome' => 'applied', 'source_uri' => $payload['source_uri'], 'redirection_ref' => $ref, 'log_id' => $log_id ];
+		$ref = ctype_digit( $exec['latest_old'] ) ? (int) $exec['latest_old'] : $exec['latest_old'];
+		return [ 'outcome' => 'applied', 'source_uri' => $payload['source_uri'], 'redirection_ref' => $ref, 'log_id' => $exec['log_id'], 'verification' => $exec['verification'] ];
 	}
 
 	private function exec_bulk_internal_link_item( array $item, string $batch_id, bool $dry_run, string $item_idem_key = '' ): array {
@@ -1129,28 +1114,12 @@ class Bulk_Job_Runner {
 			return [ 'outcome' => 'staged', 'source_post_id' => $post->ID, 'log_id' => $log_id ];
 		}
 
-		if ( function_exists( 'wp_save_post_revision' ) ) {
-			wp_save_post_revision( $post->ID );
-		}
-
-		$written = Internal_Link_Engine::write_container_html(
-			$post->ID,
-			(string) $preview['location_type'],
-			(string) $preview['location_id'],
-			(string) $preview['new_html']
-		);
-		if ( is_wp_error( $written ) || ! $written ) {
-			$msg = is_wp_error( $written ) ? $written->get_error_message() : 'Failed to write link into container.';
-			return [ 'outcome' => 'error', 'source_post_id' => $post->ID, 'code' => 'mcp_link_write_failed', 'message' => $msg ];
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'manage_bulk_operations',
 			$post->ID,
 			'link:insert',
 			$old_json,
 			$new_json,
-			Audit_Logger::STATUS_APPLIED,
 			[
 				'risk_level'      => Guard::RISK_MEDIUM,
 				'batch_id'        => $batch_id,
@@ -1158,15 +1127,11 @@ class Bulk_Job_Runner {
 				'idempotency_key' => $item_idem_key,
 			]
 		);
-
-		if ( null !== $this->indexer ) {
-			$fresh = get_post( $post->ID );
-			if ( $fresh instanceof WP_Post && 'publish' === $fresh->post_status ) {
-				$this->indexer->index_post( $fresh, true );
-			}
+		if ( is_wp_error( $exec ) ) {
+			return [ 'outcome' => 'error', 'source_post_id' => $post->ID, 'code' => $exec->get_error_code(), 'message' => $exec->get_error_message() ];
 		}
 
-		return [ 'outcome' => 'applied', 'source_post_id' => $post->ID, 'log_id' => $log_id ];
+		return [ 'outcome' => 'applied', 'source_post_id' => $post->ID, 'log_id' => $exec['log_id'], 'verification' => $exec['verification'] ];
 	}
 
 	private function exec_bulk_woo_product_item( array $item, string $batch_id, bool $dry_run, string $item_idem_key = '' ): array {
@@ -1401,23 +1366,12 @@ class Bulk_Job_Runner {
 				);
 				$changes[]  = [ 'field_key' => $op['field_key'], 'status' => 'staged_for_approval' ];
 			} else {
-				$latest_old = $this->logger->get_mutation_bus()->apply( $post->ID, $op['field_key'], $op['old'], $op['new'] );
-				if ( is_wp_error( $latest_old ) ) {
-					return [
-						'outcome'    => 'error',
-						'product_id' => $post->ID,
-						'code'       => $latest_old->get_error_code(),
-						'message'    => $latest_old->get_error_message(),
-						'log_ids'    => $log_ids,
-					];
-				}
-				$log_ids[] = $this->logger->record(
+				$exec = $this->logger->execute_live_mutation(
 					'manage_bulk_operations',
 					$post->ID,
 					$op['field_key'],
-					(string) $latest_old,
+					$op['old'],
 					$op['new'],
-					Audit_Logger::STATUS_APPLIED,
 					[
 						'risk_level'      => $op['risk'],
 						'batch_id'        => $batch_id,
@@ -1425,7 +1379,17 @@ class Bulk_Job_Runner {
 						'idempotency_key' => $idem_for_row,
 					]
 				);
-				$changes[] = [ 'field_key' => $op['field_key'], 'status' => 'applied' ];
+				if ( is_wp_error( $exec ) ) {
+					return [
+						'outcome'    => 'error',
+						'product_id' => $post->ID,
+						'code'       => $exec->get_error_code(),
+						'message'    => $exec->get_error_message(),
+						'log_ids'    => $log_ids,
+					];
+				}
+				$log_ids[] = $exec['log_id'];
+				$changes[] = [ 'field_key' => $op['field_key'], 'status' => 'applied', 'verification' => $exec['verification'] ];
 			}
 		}
 

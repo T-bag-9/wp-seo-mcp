@@ -184,30 +184,25 @@ class Tool_Media_Alt {
 			];
 		}
 
-		$saved = update_post_meta( $post->ID, '_wp_attachment_image_alt', wp_slash( $new_alt ) );
-		if ( false === $saved ) {
-			return new WP_Error( 'mcp_alt_save_failed', 'Failed to save media alt text.' );
-		}
-
-		$verification = $this->logger->verify_mutation( $post->ID, 'media:alt', $new_alt );
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'update_media_alt',
 			$post->ID,
 			'media:alt',
 			$old_alt,
 			$new_alt,
-			Audit_Logger::STATUS_APPLIED,
 			[ 'risk_level' => Guard::RISK_LOW ]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
 		return [
 			'attachment_id' => $post->ID,
 			'status'        => 'applied',
-			'log_id'        => $log_id,
-			'old_value'     => $old_alt,
+			'log_id'        => $exec['log_id'],
+			'old_value'     => $exec['latest_old'],
 			'new_value'     => $new_alt,
-			'verification'  => $verification,
+			'verification'  => $exec['verification'],
 		];
 	}
 }

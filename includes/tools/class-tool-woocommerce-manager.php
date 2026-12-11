@@ -251,26 +251,25 @@ class Tool_WooCommerce_Manager {
 			];
 		}
 
-		$latest_old = $this->logger->get_mutation_bus()->apply( $term_id, 'term:seo', $old_json, $new_json );
-		if ( is_wp_error( $latest_old ) ) {
-			return $latest_old;
-		}
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'manage_woocommerce_seo',
 			$term_id,
 			'term:seo',
-			(string) $latest_old,
+			$old_json,
 			$new_json,
-			Audit_Logger::STATUS_APPLIED,
 			[ 'risk_level' => Guard::RISK_LOW, 'snapshot_hash' => $snapshot_hash ]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 		return [
 			'term_id'        => $term_id,
 			'taxonomy'       => 'product_cat',
 			'action'         => 'update_category_seo',
 			'status'         => 'applied',
-			'log_id'         => $log_id,
+			'log_id'         => $exec['log_id'],
 			'execution_mode' => $this->guard->get_execution_mode(),
+			'verification'   => $exec['verification'],
 		];
 	}
 
@@ -640,23 +639,20 @@ class Tool_WooCommerce_Manager {
 			);
 		}
 
-		$latest_old = $this->logger->get_mutation_bus()->apply( $post_id, $field_key, $old_value, $new_value );
-		if ( is_wp_error( $latest_old ) ) {
-			return $latest_old;
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'manage_woocommerce_seo',
 			$post_id,
 			$field_key,
-			(string) $latest_old,
+			$old_value,
 			$new_value,
-			Audit_Logger::STATUS_APPLIED,
 			[
 				'risk_level'    => $risk_level,
 				'snapshot_hash' => $snapshot_hash,
 			]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
 
 		return array_merge(
 			[
@@ -664,7 +660,8 @@ class Tool_WooCommerce_Manager {
 				'action'         => $action,
 				'execution_mode' => $this->guard->get_execution_mode(),
 				'status'         => 'applied',
-				'log_id'         => $log_id,
+				'log_id'         => $exec['log_id'],
+				'verification'   => $exec['verification'],
 			],
 			$extra
 		);

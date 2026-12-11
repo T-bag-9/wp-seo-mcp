@@ -415,28 +415,28 @@ class Tool_Redirects {
 			return $res;
 		}
 
-		$redirection_id = $this->redirect_adapter->insert_redirect( $payload );
-		if ( is_wp_error( $redirection_id ) ) {
-			return $redirection_id;
-		}
-
-		$log_id = $this->logger->record(
+		$exec = $this->logger->execute_live_mutation(
 			'manage_404_and_redirects',
 			0,
 			'redirect:create',
-			(string) $redirection_id,
+			'',
 			$encoded,
-			Audit_Logger::STATUS_APPLIED,
 			[ 'risk_level' => Guard::RISK_MEDIUM ]
 		);
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
+
+		$redirection_id = ctype_digit( $exec['latest_old'] ) ? (int) $exec['latest_old'] : $exec['latest_old'];
 
 		return [
 			'status'         => 'applied',
-			'log_id'         => $log_id,
+			'log_id'         => $exec['log_id'],
 			'redirection_id' => $redirection_id,
 			'source_uri'     => $payload['source_uri'],
 			'target_url'     => $payload['target_url'],
 			'header_code'    => $header_code,
+			'verification'   => $exec['verification'],
 		];
 	}
 

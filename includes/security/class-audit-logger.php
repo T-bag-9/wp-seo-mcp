@@ -26,13 +26,14 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Audit_Logger {
 
-	public const STATUS_PENDING   = 'pending';
-	public const STATUS_APPLYING  = 'applying';
-	public const STATUS_APPLIED   = 'applied';
-	public const STATUS_REVERTING = 'reverting';
-	public const STATUS_REVERTED    = 'reverted';
-	public const STATUS_REJECTED    = 'rejected';
-	public const LOCK_TTL_SECONDS   = 120;
+	public const STATUS_PENDING        = 'pending';
+	public const STATUS_APPLYING       = 'applying';
+	public const STATUS_APPLIED        = 'applied';
+	public const STATUS_APPLY_MISMATCH = 'apply_mismatch';
+	public const STATUS_REVERTING      = 'reverting';
+	public const STATUS_REVERTED       = 'reverted';
+	public const STATUS_REJECTED       = 'rejected';
+	public const LOCK_TTL_SECONDS      = 120;
 
 	private SEO_Adapter_Interface $adapter;
 	private ?Auth $auth;
@@ -66,6 +67,22 @@ class Audit_Logger {
 	public function get_last_verification(): ?array { return $this->last_verification; }
 	public function verify_mutation( int $post_id, string $field_key, string $expected_new_value, ?string $pre_apply_hash = null ): array {
 		return $this->last_verification = $this->bus->verify_applied( $post_id, $field_key, $expected_new_value, $pre_apply_hash );
+	}
+
+	/** @param array<string, mixed> $meta @return array{log_id: int, latest_old: string, verification: array<string, mixed>}|WP_Error */
+	public function execute_live_mutation( string $tool_name, int $post_id, string $field_key, string $old_value, string $new_value, array $meta = [] ) {
+		$this->last_verification = null;
+		$pre_hash                = ( isset( $meta['snapshot_hash'] ) && is_string( $meta['snapshot_hash'] ) && '' !== $meta['snapshot_hash'] ) ? $meta['snapshot_hash'] : $this->compute_live_snapshot_hash( $post_id, $field_key, $new_value );
+		$latest_old              = $this->bus->apply( $post_id, $field_key, $old_value, $new_value );
+		if ( is_wp_error( $latest_old ) ) {
+			return $latest_old;
+		}
+		$verification = $this->verify_mutation( $post_id, $field_key, $new_value, $pre_hash );
+		$log_id       = $this->record( $tool_name, $post_id, $field_key, (string) $latest_old, $new_value, self::STATUS_APPLIED, array_merge( $meta, [ 'snapshot_hash' => $pre_hash ] ) );
+		if ( 'mismatch' === ( $verification['status'] ?? '' ) ) {
+			do_action( 'wp_seo_mcp_write_verification_mismatch', $post_id, $field_key, $log_id, $verification );
+		}
+		return [ 'log_id' => $log_id, 'latest_old' => (string) $latest_old, 'verification' => $verification ];
 	}
 
 	public function get_table_name(): string {
@@ -320,7 +337,14 @@ class Audit_Logger {
 			if ( 'mismatch' === ( $verification['status'] ?? '' ) ) {
 				do_action( 'wp_seo_mcp_write_verification_mismatch', $post_id, $field_key, $log_id, $verification );
 				if ( $strict_verify ) {
-					return new WP_Error( 'mcp_write_verification_failed', sprintf( 'Read-after-write verification mismatch for "%s" on post #%d.', $field_key, $post_id ), [ 'verification' => $verification ] );
+					$comp_res    = $this->bus->rollback( $post_id, $field_key, (string) $latest_old, (string) $log['new_value'], false );
+					$compensated = ( true === $comp_res && 'verified' === ( $this->bus->verify_applied( $post_id, $field_key, (string) $latest_old )['status'] ?? '' ) );
+					if ( $compensated ) {
+						return new WP_Error( 'mcp_write_verification_failed', sprintf( 'Read-after-write verification mismatch for "%s" on post #%d; original state restored.', $field_key, $post_id ), [ 'verification' => $verification, 'compensated' => true, 'log_status' => self::STATUS_PENDING ] );
+					}
+					$wpdb->update( $table, [ 'old_value' => (string) $latest_old, 'status' => self::STATUS_APPLY_MISMATCH, 'approved_by' => get_current_user_id(), 'approved_at' => current_time( 'mysql' ), 'locked_at' => null ], [ 'id' => $log_id ], [ '%s', '%s', '%d', '%s', '%s' ], [ '%d' ] );
+					$committed = true;
+					return new WP_Error( 'mcp_write_verification_failed', sprintf( 'Read-after-write verification mismatch for "%s" on post #%d. Marked as apply_mismatch for human review.', $field_key, $post_id ), [ 'verification' => $verification, 'compensated' => false, 'log_status' => self::STATUS_APPLY_MISMATCH, 'requires_human_review' => true ] );
 				}
 			}
 
@@ -434,8 +458,9 @@ class Audit_Logger {
 		if ( self::STATUS_REVERTING === $log['status'] && ! $is_stale_lock ) {
 			return new WP_Error( 'mcp_concurrent_mutation', 'This change is already being processed by another request.' );
 		}
-		if ( self::STATUS_APPLIED !== $log['status'] && ! $is_stale_lock ) {
-			return new WP_Error( 'mcp_log_not_applied', 'Only applied changes can be rolled back.' );
+		$is_reversible_status = in_array( (string) $log['status'], [ self::STATUS_APPLIED, self::STATUS_APPLY_MISMATCH ], true );
+		if ( ! $is_reversible_status && ! $is_stale_lock ) {
+			return new WP_Error( 'mcp_log_not_applied', 'Only applied or apply_mismatch changes can be rolled back.' );
 		}
 
 		$post_id   = (int) $log['post_id'];
@@ -451,7 +476,8 @@ class Audit_Logger {
 			return $cap_check;
 		}
 
-		$lock_res = $this->acquire_log_lock( $log_id, self::STATUS_APPLIED, self::STATUS_REVERTING );
+		$base_status = self::STATUS_APPLY_MISMATCH === $log['status'] ? self::STATUS_APPLY_MISMATCH : self::STATUS_APPLIED;
+		$lock_res    = $this->acquire_log_lock( $log_id, $base_status, self::STATUS_REVERTING );
 		if ( is_wp_error( $lock_res ) ) {
 			return $lock_res;
 		}
@@ -472,7 +498,7 @@ class Audit_Logger {
 			return new WP_Error( 'mcp_rollback_exception', $e->getMessage() );
 		} finally {
 			if ( ! $committed ) {
-				$this->release_log_lock( $log_id, self::STATUS_APPLIED, self::STATUS_REVERTING );
+				$this->release_log_lock( $log_id, $base_status, self::STATUS_REVERTING );
 			}
 		}
 	}
