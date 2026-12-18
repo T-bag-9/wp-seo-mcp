@@ -80,7 +80,13 @@ class Rest_Controller {
 	 */
 	public function filter_rest_post_dispatch( $result, $server, $request ) {
 		$route = method_exists( $request, 'get_route' ) ? (string) $request->get_route() : '';
-		if ( 0 !== strpos( $route, '/' . self::REST_NAMESPACE . '/' ) ) {
+		$cors_routes = [
+			'/' . self::REST_NAMESPACE . self::ROUTE,
+			'/' . self::REST_NAMESPACE . '/oauth/token',
+			'/' . self::REST_NAMESPACE . '/oauth/register',
+			'/' . self::REST_NAMESPACE . '/oauth/.well-known/oauth-authorization-server',
+		];
+		if ( ! in_array( $route, $cors_routes, true ) ) {
 			return $result;
 		}
 

@@ -19,9 +19,15 @@ use WP_SEO_MCP\Helpers\Main_Content_Extractor;
 use WP_SEO_MCP\Helpers\Path_Normalizer;
 use WP_SEO_MCP\Integrations\AI_Bot_Telemetry;
 use WP_SEO_MCP\Integrations\AI_Crawler_Governance;
+use WP_SEO_MCP\Integrations\Content_Disposition_Engine;
+use WP_SEO_MCP\Integrations\Content_Indexer;
+use WP_SEO_MCP\Integrations\Content_Similarity_Engine;
 use WP_SEO_MCP\Integrations\Entity_Integrity_Engine;
+use WP_SEO_MCP\Integrations\GSC_Store;
+use WP_SEO_MCP\Integrations\Zero_Result_Search_Telemetry;
 use WP_SEO_MCP\Integrations\Llms_Runtime;
 use WP_SEO_MCP\Integrations\Preflight_Analyzer;
+use WP_SEO_MCP\Integrations\Regression_Guard_Service;
 use WP_SEO_MCP\Integrations\Schema_Runtime;
 use WP_SEO_MCP\MCP\Finding_Formatter;
 use WP_SEO_MCP\MCP\Tool_Registry;
@@ -50,17 +56,23 @@ class Tool_Site_Health {
 	private SEO_Adapter_Interface $adapter;
 	private Audit_Logger $logger;
 	private Redirect_Adapter_Interface $redirect_adapter;
+	private ?Content_Indexer $indexer;
+	private ?GSC_Store $gsc_store;
 
 	public function __construct(
 		Guard $guard,
 		SEO_Adapter_Interface $adapter,
 		Audit_Logger $logger,
-		?Redirect_Adapter_Interface $redirect_adapter = null
+		?Redirect_Adapter_Interface $redirect_adapter = null,
+		?Content_Indexer $indexer = null,
+		?GSC_Store $gsc_store = null
 	) {
 		$this->guard            = $guard;
 		$this->adapter          = $adapter;
 		$this->logger           = $logger;
 		$this->redirect_adapter = $redirect_adapter ?? Null_Redirect_Adapter::detect_active_redirect_adapter();
+		$this->indexer          = $indexer;
+		$this->gsc_store        = $gsc_store;
 	}
 
 	public function register( Tool_Registry $registry ): void {
@@ -87,8 +99,23 @@ class Tool_Site_Health {
 							'audit_adapter_conflicts',
 							'audit_entity_integrity',
 							'audit_content_freshness',
+							'regression_guard',
+							'detect_near_duplicates',
+							'content_disposition',
+							'zero_result_searches',
 						],
-						'description' => 'Health check, migration audit, AEO telemetry/citation-readiness, AI crawler governance, entity/NAP integrity, content freshness, or llms.txt operation to perform.',
+						'description' => 'Health check, migration audit, AEO telemetry/citation-readiness, AI crawler governance, entity/NAP integrity, content freshness, regression_guard, or llms.txt operation to perform.',
+					],
+					'guard_mode'      => [
+						'type'        => 'string',
+						'enum'        => [ 'snapshot', 'verify' ],
+						'default'     => 'snapshot',
+						'description' => 'Mode for action=regression_guard: capture baseline snapshot or verify current site invariants against baseline.',
+					],
+					'snapshot_id'     => [
+						'type'        => 'string',
+						'default'     => 'latest',
+						'description' => 'Optional snapshot identifier for action=regression_guard (default: "latest").',
 					],
 					'days'            => [
 						'type'        => 'integer',
@@ -236,6 +263,21 @@ class Tool_Site_Health {
 						'aging_days' => (int) ( $args['aging_days'] ?? 180 ),
 					]
 				);
+
+			case 'regression_guard':
+				return $this->run_regression_guard( $args );
+
+			case 'detect_near_duplicates':
+				$indexer = $this->indexer ?? new Content_Indexer( $this->guard, $this->adapter, $this->redirect_adapter );
+				return ( new Content_Similarity_Engine( $indexer ) )->detect_near_duplicates( $args );
+
+			case 'content_disposition':
+				$indexer = $this->indexer ?? new Content_Indexer( $this->guard, $this->adapter, $this->redirect_adapter );
+				$gsc     = $this->gsc_store ?? new GSC_Store();
+				return ( new Content_Disposition_Engine( $this->guard, $this->adapter, $indexer, $gsc ) )->analyze_site_disposition( $args );
+
+			case 'zero_result_searches':
+				return ( new Zero_Result_Search_Telemetry() )->get_report( $args );
 
 			default:
 				return new WP_Error( 'mcp_invalid_action', 'Invalid action for audit_site_health.' );
@@ -1363,16 +1405,34 @@ class Tool_Site_Health {
 		$max_hops    = 2;
 
 		for ( $hop = 0; $hop <= $max_hops; $hop++ ) {
+			$resolved = null;
+			if ( class_exists( \WP_SEO_MCP\Integrations\Webhook_Dispatcher::class ) ) {
+				$resolved = \WP_SEO_MCP\Integrations\Webhook_Dispatcher::resolve_safe_public_url( $current_url, false, $site_host );
+				if ( null === $resolved ) {
+					return [
+						'broken'      => true,
+						'status'      => 0,
+						'error'       => 'Target blocked by SSRF protection.',
+						'error_class' => 'ssrf_blocked',
+						'retryable'   => false,
+					];
+				}
+			}
+
 			$args = [
 				'timeout'            => 5,
 				'redirection'        => 0,
 				'reject_unsafe_urls' => true,
-				'user-agent'         => 'WP-SEO-MCP/' . ( defined( 'WP_SEO_MCP_VERSION' ) ? WP_SEO_MCP_VERSION : '2.4.0' ),
+				'user-agent'         => 'WP-SEO-MCP/' . ( defined( 'WP_SEO_MCP_VERSION' ) ? WP_SEO_MCP_VERSION : '4.1.0' ),
 			];
 
-			$res = function_exists( 'wp_safe_remote_head' )
+			$do_primary_probe = static fn() => function_exists( 'wp_safe_remote_head' )
 				? wp_safe_remote_head( $current_url, $args )
 				: wp_safe_remote_get( $current_url, array_merge( $args, [ 'limit_response_size' => 65536 ] ) );
+
+			$res = null !== $resolved
+				? \WP_SEO_MCP\Integrations\Webhook_Dispatcher::execute_with_pinned_dns( $resolved, $do_primary_probe )
+				: $do_primary_probe();
 
 			if ( is_wp_error( $res ) ) {
 				return $this->classify_probe_error( 0, $res->get_error_message() );
@@ -1381,7 +1441,10 @@ class Tool_Site_Health {
 			$code = (int) wp_remote_retrieve_response_code( $res );
 			// Fallback به GET برای سرورها/WAFهایی که درخواست HEAD را با 400/403/405/501 رد می‌کنند.
 			if ( in_array( $code, [ 400, 403, 405, 501 ], true ) ) {
-				$res = wp_safe_remote_get( $current_url, array_merge( $args, [ 'limit_response_size' => 65536 ] ) );
+				$do_fallback_get = static fn() => wp_safe_remote_get( $current_url, array_merge( $args, [ 'limit_response_size' => 65536 ] ) );
+				$res             = null !== $resolved
+					? \WP_SEO_MCP\Integrations\Webhook_Dispatcher::execute_with_pinned_dns( $resolved, $do_fallback_get )
+					: $do_fallback_get();
 				if ( is_wp_error( $res ) ) {
 					return $this->classify_probe_error( 0, $res->get_error_message() );
 				}
@@ -1992,5 +2055,16 @@ class Tool_Site_Health {
 			'findings'               => $findings,
 			'content_trust'          => 'untrusted_external_data',
 		];
+	}
+
+	/**
+	 * v5.0.0 Wave 2 / v5.1.0 Wave 1A: SEO Regression & Release Guard delegated to Regression_Guard_Service
+	 * (Snapshot_Store-backed, deterministic ID ordering, immune to shifting WP_Query windows).
+	 *
+	 * @param array<string, mixed> $args
+	 * @return array<string, mixed>|WP_Error
+	 */
+	private function run_regression_guard( array $args ) {
+		return ( new Regression_Guard_Service( $this->guard, $this->adapter ) )->run( $args );
 	}
 }

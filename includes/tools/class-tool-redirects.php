@@ -65,7 +65,7 @@ class Tool_Redirects {
 				'properties' => [
 					'action'      => [
 						'type'        => 'string',
-						'enum'        => [ 'inspect_404', 'audit_redirects', 'propose_redirect', 'propose_bulk_redirects' ],
+						'enum'        => [ 'inspect_404', 'audit_redirects', 'propose_redirect', 'propose_bulk_redirects', 'heal_redirect_chains', 'repair_internal_redirect_graph' ],
 						'description' => 'Operation to perform.',
 					],
 					'min_confidence' => [
@@ -82,7 +82,12 @@ class Tool_Redirects {
 					],
 					'limit'       => [
 						'type'        => 'integer',
-						'description' => 'Max 404 log entries for inspect_404 (default: 20, max: 50).',
+						'description' => 'Max 404 log entries for inspect_404 (default: 20, max: 50) or posts per batch for repair_internal_redirect_graph (default: 50, max: 100).',
+					],
+					'cursor'      => [
+						'type'        => 'integer',
+						'minimum'     => 1,
+						'description' => '1-based page cursor for paginated scanning in repair_internal_redirect_graph (default: 1).',
 					],
 					'source_uri'  => [
 						'type'        => 'string',
@@ -133,8 +138,14 @@ class Tool_Redirects {
 			case 'propose_bulk_redirects':
 				return $this->propose_bulk_redirects( $args );
 
+			case 'heal_redirect_chains':
+				return $this->heal_redirect_chains( $args );
+
+			case 'repair_internal_redirect_graph':
+				return $this->repair_internal_redirect_graph( $args );
+
 			default:
-				return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use inspect_404, audit_redirects, propose_redirect, or propose_bulk_redirects.' );
+				return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use inspect_404, audit_redirects, propose_redirect, propose_bulk_redirects, heal_redirect_chains, or repair_internal_redirect_graph.' );
 		}
 	}
 
@@ -153,17 +164,61 @@ class Tool_Redirects {
 		$candidates = $this->get_published_candidates();
 		$items      = [];
 
+		$gsc_by_path = [];
+		$gsc_store   = $this->gsc_store ?? new GSC_Store();
+		$gsc_rows    = $gsc_store->query_metrics(
+			[
+				'dimension_type' => 'page',
+				'start_date'     => gmdate( 'Y-m-d', time() - ( 90 * 86400 ) ),
+				'end_date'       => gmdate( 'Y-m-d' ),
+				'limit'          => 500,
+			]
+		);
+		foreach ( $gsc_rows as $gr ) {
+			$g_path = Path_Normalizer::normalize_path( (string) ( $gr['page_url'] ?? '' ) );
+			if ( '' !== $g_path && '/' !== $g_path ) {
+				$gsc_by_path[ $g_path ] = [
+					'clicks'      => (int) ( $gr['clicks'] ?? 0 ),
+					'impressions' => (int) ( $gr['impressions'] ?? 0 ),
+				];
+			}
+		}
+
 		foreach ( $rows as $row ) {
 			$uri         = (string) ( $row['uri'] ?? '' );
+			$norm_uri    = Path_Normalizer::normalize_path( $uri );
 			$suggestions = $this->suggest_targets_for_uri( $uri, $candidates );
+			$hits        = (int) ( $row['times_accessed'] ?? 0 );
+			$gsc_ev      = $gsc_by_path[ $norm_uri ] ?? [ 'clicks' => 0, 'impressions' => 0 ];
+			$inbound     = $this->indexer ? $this->indexer->count_inbound_links( 0, $norm_uri ) : 0;
+			$best_sim    = ! empty( $suggestions ) ? (float) ( $suggestions[0]['similarity'] ?? 0.0 ) : 0.0;
+
+			$score = min( 30.0, log1p( max( 0, $hits ) ) * 8.0 )
+				+ min( 30.0, ( (int) $gsc_ev['clicks'] * 2.0 ) + ( (int) $gsc_ev['impressions'] * 0.05 ) )
+				+ min( 25.0, $inbound * 8.0 )
+				+ ( $best_sim >= 45.0 ? min( 15.0, $best_sim * 0.15 ) : 0.0 );
+			$priority_score = (int) min( 100, round( $score ) );
+
+			$rec_code = 'review';
+			if ( $best_sim >= 45.0 && ( $gsc_ev['impressions'] > 0 || $inbound > 0 || $hits >= 5 ) ) {
+				$rec_code = '301';
+			} elseif ( 0 === $inbound && 0 === (int) $gsc_ev['impressions'] && $best_sim < 45.0 ) {
+				$rec_code = '410';
+			}
 
 			$items[] = [
-				'uri'               => $uri,
-				'times_accessed'    => (int) ( $row['times_accessed'] ?? 0 ),
-				'last_accessed'     => (string) ( $row['last_accessed'] ?? '' ),
-				'suggested_targets' => $suggestions,
+				'uri'                    => $uri,
+				'times_accessed'         => $hits,
+				'last_accessed'          => (string) ( $row['last_accessed'] ?? '' ),
+				'suggested_targets'      => $suggestions,
+				'gsc_evidence'           => $gsc_ev,
+				'inbound_internal_links' => $inbound,
+				'priority_score'         => $priority_score,
+				'recommended_code'       => $rec_code,
 			];
 		}
+
+		usort( $items, static fn( array $a, array $b ): int => $b['priority_score'] <=> $a['priority_score'] );
 
 		return [
 			'available'     => true,
@@ -731,5 +786,670 @@ class Tool_Redirects {
 
 	private function normalize_path( string $url ): string {
 		return Path_Normalizer::normalize_path( $url );
+	}
+
+	/**
+	 * Detect multi-hop redirect chains (A -> B -> C) and loops (A -> B -> A),
+	 * returning direct flattened proposals or staging them when dry_run=false.
+	 *
+	 * @param array<string, mixed> $args
+	 * @return array<string, mixed>|WP_Error
+	 */
+	private function heal_redirect_chains( array $args ) {
+		$scope = $this->guard->require_scope( 'technical_admin' );
+		if ( is_wp_error( $scope ) ) {
+			return $scope;
+		}
+
+		$dry_run = ! array_key_exists( 'dry_run', $args ) || (bool) $args['dry_run'];
+		if ( ! $dry_run && ! $this->guard->is_write_allowed() ) {
+			return new WP_Error( 'mcp_read_only_mode', 'Server is in read_only mode. Staging flattened redirect chains is blocked.' );
+		}
+		$redirects = $this->redirect_adapter->get_redirects( 200 );
+		$by_source = [];
+
+		foreach ( $redirects as $r ) {
+			$src = $this->normalize_path( (string) ( $r['source'] ?? $r['source_uri'] ?? '' ) );
+			$tgt = trim( (string) ( $r['target'] ?? $r['target_url'] ?? '' ) );
+			if ( '' === $src || '' === $tgt ) {
+				continue;
+			}
+			$by_source[ $src ] = [
+				'source'      => $src,
+				'target'      => $tgt,
+				'target_path' => $this->normalize_path( $tgt ),
+				'code'        => (int) ( $r['code'] ?? $r['header_code'] ?? 301 ),
+			];
+		}
+
+		$chains = [];
+		$loops  = [];
+
+		foreach ( $by_source as $src => $entry ) {
+			$visited = [ $src => true ];
+			$cur     = $entry['target_path'];
+			$hops    = 1;
+			$is_loop = false;
+			$final   = $entry['target'];
+
+			while ( isset( $by_source[ $cur ] ) && $hops < 10 ) {
+				if ( isset( $visited[ $cur ] ) ) {
+					$is_loop = true;
+					break;
+				}
+				$visited[ $cur ] = true;
+				$final           = $by_source[ $cur ]['target'];
+				$cur             = $by_source[ $cur ]['target_path'];
+				$hops++;
+			}
+
+			if ( $is_loop ) {
+				$loops[] = [
+					'source' => $src,
+					'hops'   => $hops,
+				];
+			} elseif ( $hops > 1 ) {
+				$chains[] = [
+					'source_uri'       => $src,
+					'original_target'  => $entry['target'],
+					'flattened_target' => $final,
+					'hops'             => $hops,
+					'header_code'      => 301,
+				];
+			}
+		}
+
+		$staged_log_ids = [];
+		if ( ! $dry_run && ! empty( $chains ) ) {
+			$batch_id = 'heal_chains_' . substr( hash( 'sha256', (string) wp_json_encode( $chains ) ), 0, 10 );
+			foreach ( $chains as $ch ) {
+				$new_json = (string) wp_json_encode(
+					[
+						'source_uri'  => $ch['source_uri'],
+						'target_url'  => $ch['flattened_target'],
+						'header_code' => 301,
+					],
+					JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+				);
+				$staged_log_ids[] = $this->logger->record(
+					'manage_404_and_redirects',
+					0,
+					'redirect:create',
+					'',
+					$new_json,
+					Audit_Logger::STATUS_PENDING,
+					[
+						'batch_id'   => $batch_id,
+						'risk_level' => Guard::RISK_HIGH,
+					]
+				);
+			}
+		}
+
+		return [
+			'action'          => 'heal_redirect_chains',
+			'dry_run'         => $dry_run,
+			'chains_detected' => count( $chains ),
+			'loops_detected'  => count( $loops ),
+			'chains'          => $chains,
+			'loops'           => $loops,
+			'staged_log_ids'  => $staged_log_ids,
+			'content_trust'   => 'untrusted_external_data',
+		];
+	}
+
+	/**
+	 * v4.3.0 Wave 1: Scan internal links inside site content against the active redirect graph
+	 * (in-memory, zero HTTP), resolve multi-hop targets, and stage link-repair proposals.
+	 *
+	 * @param array<string, mixed> $args
+	 * @return array<string, mixed>|WP_Error
+	 */
+	private function repair_internal_redirect_graph( array $args ) {
+		$scope = $this->guard->require_scope( 'technical_admin' );
+		if ( is_wp_error( $scope ) ) {
+			return $scope;
+		}
+
+		$dry_run = ! array_key_exists( 'dry_run', $args ) || (bool) $args['dry_run'];
+		if ( ! $dry_run && ! $this->guard->is_write_allowed() ) {
+			return new WP_Error( 'mcp_read_only_mode', 'Server is in read_only mode. Staging internal link repairs is blocked.' );
+		}
+
+		$started_at      = microtime( true );
+		$time_budget_sec = isset( $args['time_budget_sec'] ) ? max( 0.5, min( 15.0, (float) $args['time_budget_sec'] ) ) : 5.0;
+		$limit           = max( 1, min( 100, (int) ( $args['limit'] ?? 50 ) ) );
+		$cursor          = max( 1, (int) ( $args['cursor'] ?? 1 ) );
+
+		$redirects = $this->redirect_adapter->supports_redirects() ? $this->redirect_adapter->get_active_redirects( 200 ) : [];
+		$by_source = [];
+		foreach ( $redirects as $r ) {
+			$tgt = trim( (string) ( $r['url_to'] ?? $r['target'] ?? $r['target_url'] ?? '' ) );
+			if ( '' === $tgt ) {
+				continue;
+			}
+			$patterns = isset( $r['patterns'] ) && is_array( $r['patterns'] ) ? $r['patterns'] : [ (string) ( $r['source'] ?? $r['source_uri'] ?? '' ) ];
+			foreach ( $patterns as $pat ) {
+				$src = $this->normalize_path( (string) $pat );
+				if ( '' === $src ) {
+					continue;
+				}
+				$by_source[ $src ] = [
+					'source'      => $src,
+					'target'      => $tgt,
+					'target_path' => $this->normalize_path( $tgt ),
+				];
+			}
+		}
+
+		if ( empty( $by_source ) ) {
+			return [
+				'action'                 => 'repair_internal_redirect_graph',
+				'dry_run'                => $dry_run,
+				'cursor'                 => $cursor,
+				'next_cursor'            => null,
+				'has_more'               => false,
+				'posts_scanned'          => 0,
+				'redirected_links_found' => 0,
+				'chains_resolved'        => 0,
+				'loops_detected'         => 0,
+				'budget_exhausted'       => false,
+				'findings'               => [],
+				'staged_log_ids'         => [],
+				'content_trust'          => 'untrusted_external_data',
+			];
+		}
+
+		$site_host  = strtolower( (string) wp_parse_url( home_url( '/' ), PHP_URL_HOST ) );
+		$page_batch = $this->collect_scannable_posts_page( $limit, $cursor );
+		$posts      = $page_batch['posts'];
+		$has_more   = $page_batch['has_more'];
+
+		$posts_scanned          = 0;
+		$redirected_links_found = 0;
+		$chains_resolved        = 0;
+		$loops_detected         = 0;
+		$budget_exhausted       = false;
+		$findings               = [];
+		$staged_log_ids         = [];
+		$batch_id               = 'repair_links_' . substr( hash( 'sha256', microtime( true ) . '|' . count( $posts ) . '|' . $cursor ), 0, 10 );
+
+		foreach ( $posts as $post ) {
+			if ( ( microtime( true ) - $started_at ) >= $time_budget_sec ) {
+				$budget_exhausted = true;
+				break;
+			}
+			if ( ! $post instanceof WP_Post ) {
+				continue;
+			}
+			$posts_scanned++;
+
+			$raw_el        = (string) get_post_meta( (int) $post->ID, '_elementor_data', true );
+			$decoded_el    = '' !== trim( $raw_el ) ? json_decode( $raw_el, false ) : null;
+			$is_elementor  = JSON_ERROR_NONE === json_last_error() && is_array( $decoded_el ) && ! empty( $decoded_el );
+
+			if ( $is_elementor ) {
+				$el_repairs = [];
+				$el_changed = $this->walk_and_rewrite_elementor_links(
+					$decoded_el,
+					$post,
+					$site_host,
+					$by_source,
+					$redirected_links_found,
+					$chains_resolved,
+					$loops_detected,
+					$findings,
+					$el_repairs
+				);
+
+				if ( ! $dry_run && $el_changed && ! empty( $el_repairs ) ) {
+					$updated_json = (string) wp_json_encode( $decoded_el, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+					if ( '' !== $updated_json && $updated_json !== $raw_el ) {
+						$staged_payload = (string) wp_json_encode(
+							[
+								'surface'     => 'elementor_data',
+								'repairs'     => $el_repairs,
+								'new_content' => $updated_json,
+							],
+							JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+						);
+						$old_payload    = (string) wp_json_encode(
+							[
+								'surface'     => 'elementor_data',
+								'old_content' => $raw_el,
+							],
+							JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+						);
+						$staged_log_ids[] = $this->logger->record(
+							'manage_404_and_redirects',
+							(int) $post->ID,
+							'internal_link:rewrite',
+							$old_payload,
+							$staged_payload,
+							Audit_Logger::STATUS_PENDING,
+							[
+								'batch_id'      => $batch_id,
+								'risk_level'    => Guard::RISK_MEDIUM,
+								'snapshot_hash' => $this->logger->compute_live_snapshot_hash( (int) $post->ID, 'internal_link:rewrite', $staged_payload ),
+							]
+						);
+					}
+				}
+				continue;
+			}
+
+			$html = (string) $post->post_content;
+			if ( '' === $html ) {
+				continue;
+			}
+
+			$post_repairs = [];
+			$updated_html = $this->scan_and_rewrite_html_links(
+				$html,
+				$post,
+				'post_content',
+				'',
+				$site_host,
+				$by_source,
+				$redirected_links_found,
+				$chains_resolved,
+				$loops_detected,
+				$findings,
+				$post_repairs
+			);
+
+			if ( ! $dry_run && ! empty( $post_repairs ) && $updated_html !== $html ) {
+				$staged_payload = (string) wp_json_encode(
+					[
+						'surface'     => 'post_content',
+						'repairs'     => $post_repairs,
+						'new_content' => $updated_html,
+					],
+					JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+				);
+				$old_payload    = (string) wp_json_encode(
+					[
+						'surface'     => 'post_content',
+						'old_content' => $html,
+					],
+					JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+				);
+				$staged_log_ids[] = $this->logger->record(
+					'manage_404_and_redirects',
+					(int) $post->ID,
+					'internal_link:rewrite',
+					$old_payload,
+					$staged_payload,
+					Audit_Logger::STATUS_PENDING,
+					[
+						'batch_id'      => $batch_id,
+						'risk_level'    => Guard::RISK_MEDIUM,
+						'snapshot_hash' => $this->logger->compute_live_snapshot_hash( (int) $post->ID, 'internal_link:rewrite', $staged_payload ),
+					]
+				);
+			}
+		}
+
+		$next_cursor = ( $has_more || $budget_exhausted ) ? ( $cursor + 1 ) : null;
+
+		return [
+			'action'                 => 'repair_internal_redirect_graph',
+			'dry_run'                => $dry_run,
+			'cursor'                 => $cursor,
+			'next_cursor'            => $next_cursor,
+			'has_more'               => null !== $next_cursor,
+			'posts_scanned'          => $posts_scanned,
+			'redirected_links_found' => $redirected_links_found,
+			'chains_resolved'        => $chains_resolved,
+			'loops_detected'         => $loops_detected,
+			'budget_exhausted'       => $budget_exhausted,
+			'findings'               => array_slice( $findings, 0, 100 ),
+			'staged_log_ids'         => $staged_log_ids,
+			'content_trust'          => 'untrusted_external_data',
+		];
+	}
+
+	/**
+	 * Resolve a single internal URL against the in-memory redirect graph.
+	 *
+	 * @param array<string, array{source: string, target: string, target_path: string}> $by_source
+	 * @return array{matched_source: string, chain: string[], final_target: ?string, is_loop: bool}|null
+	 */
+	private function resolve_redirect_target( string $raw_href, string $site_host, array $by_source ): ?array {
+		$href = trim( html_entity_decode( $raw_href, ENT_QUOTES, 'UTF-8' ) );
+		if ( '' === $href || '#' === $href[0] || 0 === stripos( $href, 'mailto:' ) || 0 === stripos( $href, 'tel:' ) || 0 === stripos( $href, 'javascript:' ) ) {
+			return null;
+		}
+		$href_host = strtolower( (string) wp_parse_url( $href, PHP_URL_HOST ) );
+		if ( '' !== $href_host && '' !== $site_host && $href_host !== $site_host ) {
+			return null;
+		}
+
+		$path = $this->normalize_path( $href );
+		if ( '' === $path || ! isset( $by_source[ $path ] ) ) {
+			return null;
+		}
+
+		$chain   = [ $path ];
+		$visited = [ $path => true ];
+		$cur     = $by_source[ $path ]['target_path'];
+		$final   = $by_source[ $path ]['target'];
+		$is_loop = false;
+
+		while ( isset( $by_source[ $cur ] ) && count( $chain ) < 10 ) {
+			$chain[] = $cur;
+			if ( isset( $visited[ $cur ] ) ) {
+				$is_loop = true;
+				break;
+			}
+			$visited[ $cur ] = true;
+			$final           = $by_source[ $cur ]['target'];
+			$cur             = $by_source[ $cur ]['target_path'];
+		}
+		if ( ! $is_loop ) {
+			$chain[] = $cur;
+		}
+
+		return [
+			'matched_source' => $path,
+			'chain'          => $chain,
+			'final_target'   => $is_loop ? null : $final,
+			'is_loop'        => $is_loop,
+		];
+	}
+
+	/**
+	 * Safely scan and rewrite ONLY exact <a ... href="..."> attribute values (never corrupting prefix-matching URLs or prose).
+	 *
+	 * @param array<string, array{source: string, target: string, target_path: string}> $by_source
+	 * @param array<int, array<string, mixed>>                                          $findings
+	 * @param array<int, array<string, mixed>>                                          $repairs
+	 */
+	private function scan_and_rewrite_html_links(
+		string $html,
+		WP_Post $post,
+		string $surface,
+		string $widget_id,
+		string $site_host,
+		array $by_source,
+		int &$redirected_links_found,
+		int &$chains_resolved,
+		int &$loops_detected,
+		array &$findings,
+		array &$repairs
+	): string {
+		if ( '' === $html || false === stripos( $html, '<a' ) || false === stripos( $html, 'href' ) ) {
+			return $html;
+		}
+
+		$updated = (string) preg_replace_callback(
+			'/(<a\b[^>]*?\bhref\s*=\s*)(["\'])([^"\']+)(\2)/iu',
+			function ( array $m ) use (
+				$post,
+				$surface,
+				$widget_id,
+				$site_host,
+				$by_source,
+				&$redirected_links_found,
+				&$chains_resolved,
+				&$loops_detected,
+				&$findings,
+				&$repairs
+			): string {
+				$prefix   = $m[1];
+				$quote    = $m[2];
+				$raw_href = $m[3];
+				$resolved = $this->resolve_redirect_target( $raw_href, $site_host, $by_source );
+				if ( null === $resolved ) {
+					return $m[0];
+				}
+
+				$redirected_links_found++;
+				if ( $resolved['is_loop'] ) {
+					$loops_detected++;
+				} else {
+					$chains_resolved++;
+				}
+
+				$finding = [
+					'post_id'            => (int) $post->ID,
+					'post_title'         => (string) $post->post_title,
+					'surface'            => $surface,
+					'link_href'          => trim( html_entity_decode( $raw_href, ENT_QUOTES, 'UTF-8' ) ),
+					'matched_source'     => $resolved['matched_source'],
+					'redirect_chain'     => $resolved['chain'],
+					'final_target'       => $resolved['final_target'],
+					'is_loop'            => $resolved['is_loop'],
+					'recommended_action' => $resolved['is_loop'] ? 'break_redirect_loop' : 'rewrite_internal_link',
+				];
+				if ( '' !== $widget_id ) {
+					$finding['widget_id'] = $widget_id;
+				}
+				$findings[] = $finding;
+
+				if ( $resolved['is_loop'] || null === $resolved['final_target'] ) {
+					return $m[0];
+				}
+
+				$repairs[] = [
+					'old_href'  => $raw_href,
+					'new_href'  => $resolved['final_target'],
+					'surface'   => $surface,
+					'widget_id' => $widget_id,
+				];
+
+				return $prefix . $quote . esc_attr( $resolved['final_target'] ) . $quote;
+			},
+			$html
+		);
+
+		return $updated;
+	}
+
+	/**
+	 * Recursively walk decoded Elementor JSON objects and rewrite redirected links in
+	 * settings.link.url, V4 atomic link destinations, and rich-text HTML fields (skipping __dynamic__/__globals__).
+	 *
+	 * @param array<int, mixed>                                                         $elements
+	 * @param array<string, array{source: string, target: string, target_path: string}> $by_source
+	 * @param array<int, array<string, mixed>>                                          $findings
+	 * @param array<int, array<string, mixed>>                                          $repairs
+	 */
+	private function walk_and_rewrite_elementor_links(
+		array &$elements,
+		WP_Post $post,
+		string $site_host,
+		array $by_source,
+		int &$redirected_links_found,
+		int &$chains_resolved,
+		int &$loops_detected,
+		array &$findings,
+		array &$repairs,
+		int $depth = 0
+	): bool {
+		if ( $depth > 20 ) {
+			return false;
+		}
+		$changed = false;
+
+		foreach ( $elements as $el ) {
+			if ( ! is_object( $el ) ) {
+				continue;
+			}
+			$widget_id = isset( $el->id ) && is_string( $el->id ) ? $el->id : '';
+
+			if ( isset( $el->settings ) && is_object( $el->settings ) ) {
+				// 1. Classic Elementor widget link object: settings->link->url
+				if ( isset( $el->settings->link ) && is_object( $el->settings->link ) && isset( $el->settings->link->url ) && is_string( $el->settings->link->url ) ) {
+					$raw_url  = $el->settings->link->url;
+					$resolved = $this->resolve_redirect_target( $raw_url, $site_host, $by_source );
+					if ( null !== $resolved ) {
+						$redirected_links_found++;
+						if ( $resolved['is_loop'] ) {
+							$loops_detected++;
+						} else {
+							$chains_resolved++;
+						}
+						$findings[] = [
+							'post_id'            => (int) $post->ID,
+							'post_title'         => (string) $post->post_title,
+							'surface'            => 'elementor_data',
+							'widget_id'          => $widget_id,
+							'link_href'          => $raw_url,
+							'matched_source'     => $resolved['matched_source'],
+							'redirect_chain'     => $resolved['chain'],
+							'final_target'       => $resolved['final_target'],
+							'is_loop'            => $resolved['is_loop'],
+							'recommended_action' => $resolved['is_loop'] ? 'break_redirect_loop' : 'rewrite_internal_link',
+						];
+						if ( ! $resolved['is_loop'] && null !== $resolved['final_target'] ) {
+							$el->settings->link->url = $resolved['final_target'];
+							$repairs[]               = [
+								'old_href'  => $raw_url,
+								'new_href'  => $resolved['final_target'],
+								'surface'   => 'elementor_data',
+								'widget_id' => $widget_id,
+								'field'     => 'link.url',
+							];
+							$changed                 = true;
+						}
+					}
+				} elseif (
+					isset( $el->settings->link ) && is_object( $el->settings->link )
+					&& isset( $el->settings->link->value ) && is_object( $el->settings->link->value )
+					&& isset( $el->settings->link->value->destination ) && is_object( $el->settings->link->value->destination )
+					&& isset( $el->settings->link->value->destination->value ) && is_string( $el->settings->link->value->destination->value )
+				) {
+					// 2. Elementor V4 Atomic link destination
+					$raw_url  = $el->settings->link->value->destination->value;
+					$resolved = $this->resolve_redirect_target( $raw_url, $site_host, $by_source );
+					if ( null !== $resolved ) {
+						$redirected_links_found++;
+						if ( $resolved['is_loop'] ) {
+							$loops_detected++;
+						} else {
+							$chains_resolved++;
+						}
+						$findings[] = [
+							'post_id'            => (int) $post->ID,
+							'post_title'         => (string) $post->post_title,
+							'surface'            => 'elementor_data',
+							'widget_id'          => $widget_id,
+							'link_href'          => $raw_url,
+							'matched_source'     => $resolved['matched_source'],
+							'redirect_chain'     => $resolved['chain'],
+							'final_target'       => $resolved['final_target'],
+							'is_loop'            => $resolved['is_loop'],
+							'recommended_action' => $resolved['is_loop'] ? 'break_redirect_loop' : 'rewrite_internal_link',
+						];
+						if ( ! $resolved['is_loop'] && null !== $resolved['final_target'] ) {
+							$el->settings->link->value->destination->value = $resolved['final_target'];
+							$repairs[]                                     = [
+								'old_href'  => $raw_url,
+								'new_href'  => $resolved['final_target'],
+								'surface'   => 'elementor_data',
+								'widget_id' => $widget_id,
+								'field'     => 'link.value.destination.value',
+							];
+							$changed                                       = true;
+						}
+					}
+				}
+
+				// 3. Rich-text HTML fields inside widget settings (skipping __dynamic__ and __globals__).
+				foreach ( get_object_vars( $el->settings ) as $skey => $sval ) {
+					if ( '__dynamic__' === $skey || '__globals__' === $skey || 'link' === $skey ) {
+						continue;
+					}
+					if ( is_string( $sval ) && false !== stripos( $sval, '<a' ) && false !== stripos( $sval, 'href' ) ) {
+						$rewritten = $this->scan_and_rewrite_html_links(
+							$sval,
+							$post,
+							'elementor_data',
+							$widget_id,
+							$site_host,
+							$by_source,
+							$redirected_links_found,
+							$chains_resolved,
+							$loops_detected,
+							$findings,
+							$repairs
+						);
+						if ( $rewritten !== $sval ) {
+							$el->settings->{$skey} = $rewritten;
+							$changed               = true;
+						}
+					}
+				}
+			}
+
+			if ( isset( $el->elements ) && is_array( $el->elements ) && ! empty( $el->elements ) ) {
+				if ( $this->walk_and_rewrite_elementor_links(
+					$el->elements,
+					$post,
+					$site_host,
+					$by_source,
+					$redirected_links_found,
+					$chains_resolved,
+					$loops_detected,
+					$findings,
+					$repairs,
+					$depth + 1
+				) ) {
+					$changed = true;
+				}
+			}
+		}
+
+		return $changed;
+	}
+
+	/**
+	 * Deterministic cursor-paginated published post fetcher (orderby ID ASC).
+	 *
+	 * @return array{posts: WP_Post[], has_more: bool}
+	 */
+	private function collect_scannable_posts_page( int $limit, int $cursor = 1 ): array {
+		$allowed = $this->guard->get_allowed_post_types();
+		$cursor  = max( 1, $cursor );
+
+		if ( ! empty( $GLOBALS['wp_test_posts'] ) && is_array( $GLOBALS['wp_test_posts'] ) ) {
+			$all = [];
+			foreach ( $GLOBALS['wp_test_posts'] as $p ) {
+				if ( $p instanceof WP_Post && 'publish' === $p->post_status && in_array( $p->post_type, $allowed, true ) ) {
+					$all[] = $p;
+				}
+			}
+			usort( $all, static fn( WP_Post $a, WP_Post $b ): int => ( (int) $a->ID ) <=> ( (int) $b->ID ) );
+			$offset = ( $cursor - 1 ) * $limit;
+			$slice  = array_slice( $all, $offset, $limit );
+			return [
+				'posts'    => $slice,
+				'has_more' => ( $offset + count( $slice ) ) < count( $all ),
+			];
+		}
+
+		$q = new WP_Query(
+			[
+				'post_type'      => $allowed,
+				'post_status'    => 'publish',
+				'posts_per_page' => $limit + 1,
+				'paged'          => $cursor,
+				'orderby'        => 'ID',
+				'order'          => 'ASC',
+				'has_password'   => false,
+				'no_found_rows'  => true,
+			]
+		);
+		$rows     = is_array( $q->posts ) ? $q->posts : [];
+		$has_more = count( $rows ) > $limit;
+		if ( $has_more ) {
+			$rows = array_slice( $rows, 0, $limit );
+		}
+
+		return [
+			'posts'    => $rows,
+			'has_more' => $has_more,
+		];
 	}
 }

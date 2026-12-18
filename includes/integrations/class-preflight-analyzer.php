@@ -279,6 +279,8 @@ class Preflight_Analyzer {
 			$warnings[] = sprintf( 'An active redirect rule already exists for "%s".', $url_path );
 		}
 
+		$blast_radius = $this->compute_blast_radius_details( $pid, $url_path, $post, $inbound_from, $gsc_summary, $dependent_children );
+
 		$out_payload = [
 			'post_id'             => $pid,
 			'url'                 => $url,
@@ -292,6 +294,7 @@ class Preflight_Analyzer {
 			'current_robots'      => $robots,
 			'current_canonical'   => $canonical,
 			'has_active_redirect' => $has_redir,
+			'blast_radius'        => $blast_radius,
 			'warnings'            => $warnings,
 		];
 		if ( is_array( $arch_node ) ) {
@@ -306,6 +309,93 @@ class Preflight_Analyzer {
 		}
 
 		return $out_payload;
+	}
+
+	/**
+	 * Explicit Blast-Radius entry point for pre-edit / pre-delete safety checks.
+	 *
+	 * @return array<string, mixed>
+	 */
+	public function analyze_blast_radius( int $post_id = 0, string $raw_url = '', string $proposed_change = 'generic' ): array {
+		return $this->analyze_url_impact( $post_id, $raw_url, $proposed_change );
+	}
+
+	/**
+	 * @param int[]                $inbound_from
+	 * @param array<string, mixed> $gsc_summary
+	 * @return array<string, mixed>
+	 */
+	private function compute_blast_radius_details(
+		int $pid,
+		string $url_path,
+		?WP_Post $post,
+		array $inbound_from,
+		array $gsc_summary,
+		int $dependent_children
+	): array {
+		$menu_refs = [];
+		if ( $pid > 0 && ! empty( $GLOBALS['wp_test_posts'] ) && is_array( $GLOBALS['wp_test_posts'] ) ) {
+			foreach ( $GLOBALS['wp_test_posts'] as $tp ) {
+				if ( $tp instanceof WP_Post && 'nav_menu_item' === $tp->post_type ) {
+					$obj_id = (int) get_post_meta( (int) $tp->ID, '_menu_item_object_id', true );
+					$m_url  = (string) get_post_meta( (int) $tp->ID, '_menu_item_url', true );
+					if ( $obj_id === $pid || ( '' !== $m_url && Path_Normalizer::normalize_path( $m_url ) === $url_path ) ) {
+						$menu_refs[] = [
+							'menu_item_id' => (int) $tp->ID,
+							'label'        => (string) $tp->post_title,
+						];
+					}
+				}
+			}
+		} elseif ( $pid > 0 && function_exists( 'wp_get_nav_menus' ) && function_exists( 'wp_get_nav_menu_items' ) ) {
+			foreach ( (array) wp_get_nav_menus() as $menu ) {
+				if ( is_object( $menu ) && isset( $menu->term_id ) ) {
+					foreach ( (array) wp_get_nav_menu_items( (int) $menu->term_id ) as $mi ) {
+						if ( is_object( $mi ) && (int) ( $mi->object_id ?? 0 ) === $pid ) {
+							$menu_refs[] = [
+								'menu_item_id' => (int) ( $mi->ID ?? 0 ),
+								'label'        => (string) ( $mi->title ?? '' ),
+							];
+						}
+					}
+				}
+			}
+		}
+
+		$tax_count = 0;
+		if ( $pid > 0 && $post instanceof WP_Post && function_exists( 'get_object_taxonomies' ) && function_exists( 'wp_get_object_terms' ) ) {
+			$taxes = (array) get_object_taxonomies( $post->post_type, 'names' );
+			if ( ! empty( $taxes ) ) {
+				$terms = wp_get_object_terms( $pid, $taxes, [ 'fields' => 'ids' ] );
+				if ( is_array( $terms ) ) {
+					$tax_count = count( $terms );
+				}
+			}
+		}
+
+		$is_product   = $post instanceof WP_Post && 'product' === $post->post_type;
+		$stock_status = $is_product && $pid > 0 ? (string) get_post_meta( $pid, '_stock_status', true ) : '';
+
+		$score = min( 30, count( $inbound_from ) * 5 )
+			+ min( 25, count( $menu_refs ) * 15 )
+			+ min( 25, (int) floor( ( (int) ( $gsc_summary['clicks'] ?? 0 ) ) / 2 ) + ( (int) ( $gsc_summary['impressions'] ?? 0 ) >= 100 ? 10 : 0 ) )
+			+ min( 15, $dependent_children * 8 )
+			+ ( $is_product && 'instock' === $stock_status ? 10 : 0 );
+		$score = (int) max( 0, min( 100, $score ) );
+		$band  = $score >= 70 ? 'critical' : ( $score >= 40 ? 'high' : ( $score >= 15 ? 'medium' : 'low' ) );
+
+		return [
+			'blast_radius_score'  => $score,
+			'blast_radius_band'   => $band,
+			'inbound_links_count' => count( $inbound_from ),
+			'menu_references'     => array_slice( $menu_refs, 0, 10 ),
+			'taxonomy_term_count' => $tax_count,
+			'dependent_children'  => $dependent_children,
+			'gsc_28d_clicks'      => (int) ( $gsc_summary['clicks'] ?? 0 ),
+			'gsc_28d_impressions' => (int) ( $gsc_summary['impressions'] ?? 0 ),
+			'woo_is_product'      => $is_product,
+			'woo_stock_status'    => $stock_status,
+		];
 	}
 
 	/**

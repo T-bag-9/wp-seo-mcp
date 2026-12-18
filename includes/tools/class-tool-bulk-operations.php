@@ -28,7 +28,7 @@ class Tool_Bulk_Operations {
 	public function register( Tool_Registry $registry ): void {
 		$registry->register(
 			'manage_bulk_operations',
-			'Create, step-execute, pause, resume, inspect, or batch-rollback safe bulk SEO jobs (bulk_meta, bulk_media_alt, bulk_alt_sync, bulk_redirects, bulk_internal_links, bulk_woo_products) with per-item error isolation and dry-run simulation.',
+			'Create, step-execute, pause, resume, inspect, or batch-rollback safe bulk SEO jobs (bulk_meta, bulk_media_alt, bulk_alt_sync, bulk_redirects, bulk_internal_links, bulk_woo_products, bulk_db_cleanup, bulk_broken_links, bulk_media_resize) with per-item error isolation and dry-run simulation.',
 			[
 				'type'       => 'object',
 				'required'   => [ 'action' ],

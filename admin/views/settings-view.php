@@ -67,6 +67,10 @@ $notices_map = [
 	'webhook_registered'   => 'وب‌هوک جدید ثبت شد. کلید امضای HMAC فقط همین یک‌بار نمایش داده می‌شود.',
 	'webhook_deleted'      => 'وب‌هوک انتخاب‌شده با موفقیت حذف شد.',
 	'webhook_pinged'       => 'پینگ تست امضاشده (webhook.test) برای مقصد ارسال شد.',
+	'serper_saved'         => 'کلید API سرویس Serper.dev به‌صورت رمزنگاری‌شده ذخیره شد.',
+	'serper_deleted'       => 'کلید API سرویس Serper.dev حذف شد.',
+	'dataforseo_saved'     => 'اعتبارنامه DataForSEO به‌صورت رمزنگاری‌شده ذخیره شد.',
+	'dataforseo_deleted'   => 'اعتبارنامه DataForSEO حذف شد.',
 ];
 
 $scope_labels = [
@@ -491,6 +495,7 @@ $partials_dir             = __DIR__ . '/partials/';
 	} else {
 		$tab_partials = [
 			'overview' => 'tab-overview.php',
+			'keywords' => 'tab-keywords.php',
 			'connect'  => 'tab-connect.php',
 			'activity' => 'tab-activity.php',
 			'reports'  => 'tab-reports.php',

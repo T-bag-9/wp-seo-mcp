@@ -542,7 +542,7 @@ class JsonRpc_Handler {
 			];
 		}
 
-		if ( in_array( $tool_name, [ 'update_seo_metadata', 'edit_elementor_text', 'edit_gutenberg_blocks' ], true ) ) {
+		if ( in_array( $tool_name, [ 'update_seo_metadata', 'edit_elementor_text', 'edit_gutenberg_blocks', 'edit_classic_html_text', 'edit_post_core_text', 'edit_site_and_meta_text', 'compile_optimization_bundle' ], true ) ) {
 			return [
 				'type'   => 'diff_preview',
 				'status' => (string) ( $data['status'] ?? '' ),

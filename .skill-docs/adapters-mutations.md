@@ -1,6 +1,6 @@
 # WP SEO MCP - SEO/Redirect Adapters & Mutation Handlers
 
-> Auto-generated on 2026-12-11 16:50:29 UTC (16 files).
+> Auto-generated on 2026-12-18 19:28:28 UTC (20 files).
 
 ## `includes/adapters/class-aioseo-adapter.php` [SKELETON]
 
@@ -218,6 +218,23 @@ class Yoast_Redirect_Adapter implements Redirect_Adapter_Interface {
 
 ---
 
+## `includes/mutations/class-classic-html-mutation-handler.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Mutations;
+class Classic_HTML_Mutation_Handler implements Mutation_Handler_Interface {
+    public function supports(string $field_key): bool;
+    public function required_capability(int $post_id, string $field_key): array;
+    public function compute_snapshot_hash(int $post_id, string $field_key, string $new_value_raw = ''): string;
+    public function apply(int $post_id, string $field_key, string $old_value, string $new_value);
+    public function rollback(int $post_id, string $field_key, string $old_value, string $new_value, bool $force = false);
+    /** راستی‌آزمایی پس‌ازنوشتن (Read-After-Write) روی گره‌های Classic HTML. */
+    public function verify_written_state(int $post_id, string $field_key, string $expected_new_value): array;
+}
+```
+
+---
+
 ## `includes/mutations/class-controls-mutation-handler.php` [SKELETON]
 
 ```php
@@ -236,6 +253,23 @@ class Controls_Mutation_Handler implements Mutation_Handler_Interface {
 
 ---
 
+## `includes/mutations/class-custom-text-mutation-handler.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Mutations;
+class Custom_Text_Mutation_Handler implements Mutation_Handler_Interface {
+    public function __construct(?SEO_Adapter_Interface $adapter = null);
+    public function supports(string $field_key): bool;
+    public function required_capability(int $post_id, string $field_key): array;
+    public function compute_snapshot_hash(int $post_id, string $field_key, string $new_value_raw = ''): string;
+    public function apply(int $post_id, string $field_key, string $old_value, string $new_value);
+    public function rollback(int $post_id, string $field_key, string $old_value, string $new_value, bool $force = false);
+    public function verify_written_state(int $post_id, string $field_key, string $expected_new_value): array;
+}
+```
+
+---
+
 ## `includes/mutations/class-elementor-mutation-handler.php` [SKELETON]
 
 ```php
@@ -246,6 +280,8 @@ class Elementor_Mutation_Handler implements Mutation_Handler_Interface {
     public function compute_snapshot_hash(int $post_id, string $field_key, string $new_value_raw = ''): string;
     public function apply(int $post_id, string $field_key, string $old_value, string $new_value);
     public function rollback(int $post_id, string $field_key, string $old_value, string $new_value, bool $force = false);
+    /** راستی‌آزمایی پس‌ازنوشتن (Read-After-Write): خوانش مجدد از _elementor_data و تطبیق دقیق با ... */
+    public function verify_written_state(int $post_id, string $field_key, string $expected_new_value): array;
 }
 ```
 
@@ -277,6 +313,8 @@ class Link_Redirect_Mutation_Handler implements Mutation_Handler_Interface {
     public function compute_snapshot_hash(int $post_id, string $field_key, string $new_value_raw = ''): string;
     public function apply(int $post_id, string $field_key, string $old_value, string $new_value);
     public function rollback(int $post_id, string $field_key, string $old_value, string $new_value, bool $force = false);
+    /** Read-after-write verification for internal_link:rewrite mutations. */
+    public function verify_written_state(int $post_id, string $field_key, string $expected_new_value): array;
 }
 ```
 
@@ -294,6 +332,40 @@ class Meta_Mutation_Handler implements Mutation_Handler_Interface {
     public function apply(int $post_id, string $field_key, string $old_value, string $new_value);
     public function rollback(int $post_id, string $field_key, string $old_value, string $new_value, bool $force = false);
     /** راستی‌آزمایی پس‌ازنوشتن (Read-After-Write): خوانش مجدد از دیتابیس/آداپتور و تطبیق ... */
+    public function verify_written_state(int $post_id, string $field_key, string $expected_new_value): array;
+}
+```
+
+---
+
+## `includes/mutations/class-performance-mutation-handler.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Mutations;
+/** Mutation_Bus handler for reversible runtime performance tweaks (perf:tweak) */
+class Performance_Mutation_Handler implements Mutation_Handler_Interface {
+    public function supports(string $field_key): bool;
+    public function required_capability(int $post_id, string $field_key): array;
+    public function compute_snapshot_hash(int $post_id, string $field_key, string $new_value_raw = ''): string;
+    public function apply(int $post_id, string $field_key, string $old_value, string $new_value);
+    public function rollback(int $post_id, string $field_key, string $old_value, string $new_value, bool $force = false);
+    /** Read-after-write verification for perf:tweak and perf:kill_switch. */
+    public function verify_written_state(int $post_id, string $field_key, string $expected_new_value): array;
+}
+```
+
+---
+
+## `includes/mutations/class-post-core-mutation-handler.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Mutations;
+class Post_Core_Mutation_Handler implements Mutation_Handler_Interface {
+    public function supports(string $field_key): bool;
+    public function required_capability(int $post_id, string $field_key): array;
+    public function compute_snapshot_hash(int $post_id, string $field_key, string $new_value_raw = ''): string;
+    public function apply(int $post_id, string $field_key, string $old_value, string $new_value);
+    public function rollback(int $post_id, string $field_key, string $old_value, string $new_value, bool $force = false);
     public function verify_written_state(int $post_id, string $field_key, string $expected_new_value): array;
 }
 ```

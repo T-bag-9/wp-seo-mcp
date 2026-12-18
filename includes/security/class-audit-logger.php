@@ -11,12 +11,16 @@ use WP_SEO_MCP\Adapters\Null_Redirect_Adapter;
 use WP_SEO_MCP\Adapters\Redirect_Adapter_Interface;
 use WP_SEO_MCP\Adapters\SEO_Adapter_Interface;
 use WP_SEO_MCP\Helpers\Elementor_DOM_Helper;
+use WP_SEO_MCP\Mutations\Classic_HTML_Mutation_Handler;
 use WP_SEO_MCP\Mutations\Controls_Mutation_Handler;
+use WP_SEO_MCP\Mutations\Custom_Text_Mutation_Handler;
 use WP_SEO_MCP\Mutations\Elementor_Mutation_Handler;
 use WP_SEO_MCP\Mutations\Gutenberg_Mutation_Handler;
 use WP_SEO_MCP\Mutations\Link_Redirect_Mutation_Handler;
 use WP_SEO_MCP\Mutations\Meta_Mutation_Handler;
 use WP_SEO_MCP\Mutations\Mutation_Bus;
+use WP_SEO_MCP\Mutations\Performance_Mutation_Handler;
+use WP_SEO_MCP\Mutations\Post_Core_Mutation_Handler;
 use WP_SEO_MCP\Mutations\Schema_Site_Mutation_Handler;
 use WP_SEO_MCP\Mutations\WooCommerce_Mutation_Handler;
 
@@ -56,32 +60,29 @@ class Audit_Logger {
 				new Controls_Mutation_Handler( $this->adapter ),
 				new Elementor_Mutation_Handler(),
 				new Gutenberg_Mutation_Handler(),
+				new Classic_HTML_Mutation_Handler(),
+				new Post_Core_Mutation_Handler(),
+				new Custom_Text_Mutation_Handler( $this->adapter ),
 				new Schema_Site_Mutation_Handler(),
 				new Link_Redirect_Mutation_Handler( $this->redirect_adapter, $this->adapter, $this->auth ),
 				new WooCommerce_Mutation_Handler( $this->adapter ),
+				new Performance_Mutation_Handler(),
 			]
 		);
 	}
 
 	public function get_mutation_bus(): Mutation_Bus { return $this->bus; }
 	public function get_last_verification(): ?array { return $this->last_verification; }
-	public function verify_mutation( int $post_id, string $field_key, string $expected_new_value, ?string $pre_apply_hash = null ): array {
-		return $this->last_verification = $this->bus->verify_applied( $post_id, $field_key, $expected_new_value, $pre_apply_hash );
-	}
-
+	public function verify_mutation( int $post_id, string $field_key, string $expected_new_value, ?string $pre_apply_hash = null ): array { return $this->last_verification = $this->bus->verify_applied( $post_id, $field_key, $expected_new_value, $pre_apply_hash ); }
 	/** @param array<string, mixed> $meta @return array{log_id: int, latest_old: string, verification: array<string, mixed>}|WP_Error */
 	public function execute_live_mutation( string $tool_name, int $post_id, string $field_key, string $old_value, string $new_value, array $meta = [] ) {
 		$this->last_verification = null;
 		$pre_hash                = ( isset( $meta['snapshot_hash'] ) && is_string( $meta['snapshot_hash'] ) && '' !== $meta['snapshot_hash'] ) ? $meta['snapshot_hash'] : $this->compute_live_snapshot_hash( $post_id, $field_key, $new_value );
 		$latest_old              = $this->bus->apply( $post_id, $field_key, $old_value, $new_value );
-		if ( is_wp_error( $latest_old ) ) {
-			return $latest_old;
-		}
+		if ( is_wp_error( $latest_old ) ) { return $latest_old; }
 		$verification = $this->verify_mutation( $post_id, $field_key, $new_value, $pre_hash );
 		$log_id       = $this->record( $tool_name, $post_id, $field_key, (string) $latest_old, $new_value, self::STATUS_APPLIED, array_merge( $meta, [ 'snapshot_hash' => $pre_hash ] ) );
-		if ( 'mismatch' === ( $verification['status'] ?? '' ) ) {
-			do_action( 'wp_seo_mcp_write_verification_mismatch', $post_id, $field_key, $log_id, $verification );
-		}
+		if ( 'mismatch' === ( $verification['status'] ?? '' ) ) { do_action( 'wp_seo_mcp_write_verification_mismatch', $post_id, $field_key, $log_id, $verification ); }
 		return [ 'log_id' => $log_id, 'latest_old' => (string) $latest_old, 'verification' => $verification ];
 	}
 
@@ -276,11 +277,10 @@ class Audit_Logger {
 		return [ 'batch_id' => $clean_batch, 'total' => count( $rows ), 'reverted_count' => count( $reverted ), 'conflict_count' => $conflicts, 'failed_count' => $failed, 'reverted_ids' => $reverted, 'errors' => $errors ];
 	}
 
-	/**
-	 * @return bool|WP_Error
-	 */
+	/** @return bool|WP_Error */
 	public function apply_staged( int $log_id, bool $strict_verify = false ) {
 		global $wpdb;
+		if ( 'read_only' === (string) ( \WP_SEO_MCP\get_settings()['execution_mode'] ?? 'read_only' ) ) { return new WP_Error( 'mcp_read_only_mode', 'Server is in read_only mode. Applying staged changes is blocked.' ); }
 
 		$this->last_verification = null;
 		$log                     = $this->get_log( $log_id );
@@ -322,6 +322,11 @@ class Audit_Logger {
 		if ( is_wp_error( $lock_res ) ) {
 			return $lock_res;
 		}
+		$post_tok = $post_id > 0 ? Atomic_Lock::acquire( 'wp_seo_mcp_post_mut_' . $post_id, Atomic_Lock::LOCK_TTL_SECONDS, 1500 ) : '';
+		if ( null === $post_tok ) {
+			$this->release_log_lock( $log_id, self::STATUS_PENDING, self::STATUS_APPLYING );
+			return new WP_Error( 'mcp_concurrent_mutation', 'Another mutation is currently in progress for this post. Please retry shortly.' );
+		}
 		$table     = $this->get_table_name();
 		$committed = false;
 		try {
@@ -357,9 +362,8 @@ class Audit_Logger {
 		} catch ( Throwable $e ) {
 			return new WP_Error( 'mcp_apply_exception', $e->getMessage() );
 		} finally {
-			if ( ! $committed ) {
-				$this->release_log_lock( $log_id, self::STATUS_PENDING, self::STATUS_APPLYING );
-			}
+			if ( is_string( $post_tok ) && '' !== $post_tok ) { Atomic_Lock::release( 'wp_seo_mcp_post_mut_' . $post_id, $post_tok ); }
+			if ( ! $committed ) { $this->release_log_lock( $log_id, self::STATUS_PENDING, self::STATUS_APPLYING ); }
 		}
 	}
 
@@ -443,9 +447,7 @@ class Audit_Logger {
 		return true;
 	}
 
-	/**
-	 * @return bool|WP_Error
-	 */
+	/** @return bool|WP_Error */
 	public function rollback( int $log_id, bool $force = false ) {
 		global $wpdb;
 
@@ -481,25 +483,25 @@ class Audit_Logger {
 		if ( is_wp_error( $lock_res ) ) {
 			return $lock_res;
 		}
+		$post_tok = $post_id > 0 ? Atomic_Lock::acquire( 'wp_seo_mcp_post_mut_' . $post_id, Atomic_Lock::LOCK_TTL_SECONDS, 1500 ) : '';
+		if ( null === $post_tok ) {
+			$this->release_log_lock( $log_id, $base_status, self::STATUS_REVERTING );
+			return new WP_Error( 'mcp_concurrent_mutation', 'Another mutation is currently in progress for this post. Please retry shortly.' );
+		}
 		$table     = $this->get_table_name();
 		$committed = false;
 		try {
 			$ok = $this->bus->rollback( $post_id, $field_key, (string) $log['old_value'], (string) $log['new_value'], $force );
-			if ( is_wp_error( $ok ) ) {
-				return $ok;
-			}
-			if ( ! $ok ) {
-				return new WP_Error( 'mcp_rollback_failed', 'Failed to restore previous value.' );
-			}
+			if ( is_wp_error( $ok ) ) { return $ok; }
+			if ( ! $ok ) { return new WP_Error( 'mcp_rollback_failed', 'Failed to restore previous value.' ); }
 			$wpdb->update( $table, [ 'status' => self::STATUS_REVERTED, 'locked_at' => null ], [ 'id' => $log_id ], [ '%s', '%s' ], [ '%d' ] );
 			$committed = true;
 			return true;
 		} catch ( Throwable $e ) {
 			return new WP_Error( 'mcp_rollback_exception', $e->getMessage() );
 		} finally {
-			if ( ! $committed ) {
-				$this->release_log_lock( $log_id, $base_status, self::STATUS_REVERTING );
-			}
+			if ( is_string( $post_tok ) && '' !== $post_tok ) { Atomic_Lock::release( 'wp_seo_mcp_post_mut_' . $post_id, $post_tok ); }
+			if ( ! $committed ) { $this->release_log_lock( $log_id, $base_status, self::STATUS_REVERTING ); }
 		}
 	}
 

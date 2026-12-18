@@ -93,9 +93,15 @@ function run_wave9_agency_mcp_atomic_tests(): void {
 			'client_name' => 'شرکت نمونه',
 		]
 	);
-	test_assert_true( is_array( $link_res ) && ! is_wp_error( $link_res ), '9.6: create_approval_link generates signed token' );
-	test_assert_true( false !== strpos( (string) ( $link_res['portal_url'] ?? '' ), 'format=html' ), '9.6b: portal_url includes format=html for direct browser preview' );
-	$token = (string) ( $link_res['token'] ?? '' );
+	test_assert_true( is_array( $link_res ) && ! is_wp_error( $link_res ), '9.6: create_approval_link succeeds via MCP tool' );
+	test_assert_true( ! isset( $link_res['token'] ) && ! isset( $link_res['portal_url'] ), '9.6b: MCP create_approval_link withholds raw token and portal_url (anti self-approval)' );
+	test_assert_same( 'wp_admin_only', $link_res['delivery'] ?? '', '9.6c: MCP create_approval_link marks delivery=wp_admin_only' );
+
+	// Direct wp-admin / server-side issuance returns full signed token and portal_url for human delivery
+	$admin_link = $portal->create_approval_link( $batch_id, 24, 'شرکت نمونه' );
+	test_assert_true( is_array( $admin_link ) && ! is_wp_error( $admin_link ), '9.6d: Direct wp-admin create_approval_link generates signed link' );
+	test_assert_true( false !== strpos( (string) ( $admin_link['portal_url'] ?? '' ), 'format=html' ), '9.6e: portal_url includes format=html for direct browser preview' );
+	$token = (string) ( $admin_link['token'] ?? '' );
 	test_assert_true( '' !== $token && false !== strpos( $token, '.' ), '9.7: Signed token contains payload.signature' );
 
 	// Tampered signature must fail

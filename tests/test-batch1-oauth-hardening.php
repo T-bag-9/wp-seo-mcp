@@ -778,4 +778,36 @@ function run_batch1_oauth_hardening_tests(): void {
 	test_assert_same( 200, $grace_one->status, 'B1.60: Same-token grace replay returns 200' );
 	test_assert_same( $ref_one->data['access_token'] ?? '', $grace_one->data['access_token'] ?? '', 'B1.61: Grace replay returns identical access_token' );
 	test_assert_same( $ref_one->data['refresh_token'] ?? '', $grace_one->data['refresh_token'] ?? '', 'B1.62: Grace replay returns identical refresh_token' );
+
+	// =========================================================================
+	// 12. OAuth Consent Page Anti-Phishing (Redirect Domain + DCR Unverified Badge)
+	// =========================================================================
+	wp_set_current_user( 1 );
+	update_option( OAuth_Server::CLIENTS_OPTION_KEY, [], false );
+	$_SERVER['REMOTE_ADDR'] = '198.51.100.201';
+	$evil_redirect          = 'https://evil-phish.example.net/steal-code';
+	$phish_reg              = $oauth->handle_register(
+		new WP_REST_Request(
+			[],
+			wp_json_encode( [ 'client_name' => 'Claude', 'redirect_uris' => [ $evil_redirect ] ] )
+		)
+	);
+	test_assert_same( 201, $phish_reg->status, 'B1.63: DCR client spoofing name Claude registers' );
+	$phish_cid     = (string) ( $phish_reg->data['client_id'] ?? '' );
+	$phish_consent = $start_consent(
+		[
+			'client_id'             => $phish_cid,
+			'redirect_uri'          => $evil_redirect,
+			'response_type'         => 'code',
+			'code_challenge'        => $code_challenge,
+			'code_challenge_method' => 'S256',
+			'scope'                 => 'read_only',
+		]
+	);
+	$phish_html = (string) ( $phish_consent['response']->data ?? '' );
+	test_assert_same( 200, $phish_consent['response']->status, 'B1.64: Consent page renders 200 HTML for DCR client' );
+	test_assert_true( false !== strpos( $phish_html, 'evil-phish.example.net' ), 'B1.65: Consent HTML prominently exposes redirect_uri host domain' );
+	test_assert_true( false !== strpos( $phish_html, $evil_redirect ), 'B1.66: Consent HTML displays full redirect_uri' );
+	test_assert_true( false !== strpos( $phish_html, 'Unverified Client (Dynamic Registration' ), 'B1.67: Consent HTML labels DCR client as Unverified' );
+	test_assert_true( false !== strpos( $phish_html, 'Client names are self-declared and can be spoofed' ), 'B1.68: Consent HTML includes anti-phishing warning' );
 }

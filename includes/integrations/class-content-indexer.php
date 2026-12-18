@@ -366,6 +366,64 @@ class Content_Indexer {
 		return is_array( $row ) ? $row : null;
 	}
 
+	private const ALLOWED_INDEX_COLUMNS = [
+		'post_id',
+		'post_type',
+		'editor_type',
+		'url_path',
+		'title',
+		'focus_keyword',
+		'headings_text',
+		'tokens_json',
+		'outbound_links_json',
+		'word_count',
+		'is_noindex',
+		'click_depth',
+		'inbound_count',
+		'canonical_state',
+		'canonical_target',
+		'redirect_hops',
+		'in_sitemap',
+		'content_hash',
+		'indexed_at',
+	];
+
+	/**
+	 * Cursor-based, column-projected streaming helper for seo_mcp_index.
+	 *
+	 * @param string[] $columns
+	 * @return array<int, array<string, mixed>>
+	 */
+	public function stream_indexed_rows( array $columns, int $after_post_id = 0, int $batch_size = 500 ): array {
+		global $wpdb;
+		$table         = $this->get_table_name();
+		$after_post_id = max( 0, $after_post_id );
+		$batch_size    = max( 1, min( 1000, $batch_size ) );
+
+		$safe = [];
+		foreach ( $columns as $col ) {
+			$c = sanitize_key( (string) $col );
+			if ( in_array( $c, self::ALLOWED_INDEX_COLUMNS, true ) ) {
+				$safe[] = $c;
+			}
+		}
+		if ( empty( $safe ) ) {
+			$safe = [ 'post_id' ];
+		}
+		$safe_cols = implode( ', ', array_values( array_unique( $safe ) ) );
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT {$safe_cols} FROM {$table} WHERE post_id > %d ORDER BY post_id ASC LIMIT %d",
+				$after_post_id,
+				$batch_size
+			),
+			defined( 'ARRAY_A' ) ? ARRAY_A : 'ARRAY_A'
+		);
+		return is_array( $rows ) ? $rows : [];
+	}
+
 	public function get_all_indexed_rows( int $limit = 300 ): array {
 		global $wpdb;
 		$table = $this->get_table_name();
@@ -379,6 +437,11 @@ class Content_Indexer {
 	}
 
 	public function count_inbound_links( int $target_post_id, string $target_path = '' ): int {
+		$target_row = $this->get_row( $target_post_id );
+		if ( is_array( $target_row ) && (int) ( $target_row['inbound_count'] ?? 0 ) > 0 ) {
+			return (int) $target_row['inbound_count'];
+		}
+
 		$norm_target = '' !== $target_path
 			? Path_Normalizer::normalize_path( $target_path )
 			: Path_Normalizer::normalize_path( (string) get_permalink( $target_post_id ) );
@@ -386,21 +449,35 @@ class Content_Indexer {
 			return 0;
 		}
 
-		$count = 0;
-		foreach ( $this->get_all_indexed_rows( 500 ) as $row ) {
-			if ( (int) ( $row['post_id'] ?? 0 ) === $target_post_id ) {
-				continue;
+		$count   = 0;
+		$last_id = 0;
+		$scanned = 0;
+		while ( $scanned < 5000 ) {
+			$batch = $this->stream_indexed_rows( [ 'post_id', 'outbound_links_json' ], $last_id, 500 );
+			if ( empty( $batch ) ) {
+				break;
 			}
-			$links = json_decode( (string) ( $row['outbound_links_json'] ?? '[]' ), true );
-			if ( ! is_array( $links ) ) {
-				continue;
-			}
-			foreach ( $links as $lnk ) {
-				$raw_path = is_array( $lnk ) ? (string) ( $lnk['path'] ?? '' ) : (string) $lnk;
-				if ( '' !== $raw_path && Path_Normalizer::normalize_path( $raw_path ) === $norm_target ) {
-					$count++;
-					break;
+			foreach ( $batch as $row ) {
+				$pid     = (int) ( $row['post_id'] ?? 0 );
+				$last_id = max( $last_id, $pid );
+				$scanned++;
+				if ( $pid === $target_post_id ) {
+					continue;
 				}
+				$links = json_decode( (string) ( $row['outbound_links_json'] ?? '[]' ), true );
+				if ( ! is_array( $links ) ) {
+					continue;
+				}
+				foreach ( $links as $lnk ) {
+					$raw_path = is_array( $lnk ) ? (string) ( $lnk['path'] ?? '' ) : (string) $lnk;
+					if ( '' !== $raw_path && Path_Normalizer::normalize_path( $raw_path ) === $norm_target ) {
+						$count++;
+						break;
+					}
+				}
+			}
+			if ( count( $batch ) < 500 ) {
+				break;
 			}
 		}
 
@@ -421,14 +498,49 @@ class Content_Indexer {
 	 */
 	public function rebuild_architecture_graph( array $options = [] ): array {
 		$started_at      = microtime( true );
-		$max_nodes       = max( 10, min( 1000, (int) ( $options['max_nodes'] ?? 500 ) ) );
+		$max_nodes       = max( 10, min( 5000, (int) ( $options['max_nodes'] ?? 1500 ) ) );
 		$deep_threshold  = max( 2, min( 10, (int) ( $options['deep_threshold'] ?? 4 ) ) );
 		$root_post_id    = max( 0, (int) ( $options['root_post_id'] ?? 0 ) );
 		$persist         = ! array_key_exists( 'persist', $options ) || ! empty( $options['persist'] );
 		$time_budget_sec = max( 1.0, min( 20.0, (float) ( $options['time_budget_sec'] ?? 8.0 ) ) );
 		$sitemap_urls    = isset( $options['sitemap_urls'] ) && is_array( $options['sitemap_urls'] ) ? $options['sitemap_urls'] : null;
 
-		$rows = $this->get_all_indexed_rows( $max_nodes );
+		$graph_cols = [
+			'post_id',
+			'post_type',
+			'editor_type',
+			'url_path',
+			'title',
+			'is_noindex',
+			'canonical_state',
+			'canonical_target',
+			'outbound_links_json',
+			'click_depth',
+			'inbound_count',
+			'redirect_hops',
+			'in_sitemap',
+		];
+		$rows                 = [];
+		$last_id              = 0;
+		$stream_stopped_early = false;
+		while ( count( $rows ) < $max_nodes ) {
+			if ( ( microtime( true ) - $started_at ) >= $time_budget_sec ) {
+				$stream_stopped_early = true;
+				break;
+			}
+			$chunk_size = min( 500, $max_nodes - count( $rows ) );
+			$batch      = $this->stream_indexed_rows( $graph_cols, $last_id, $chunk_size );
+			if ( empty( $batch ) ) {
+				break;
+			}
+			foreach ( $batch as $brow ) {
+				$rows[]  = $brow;
+				$last_id = max( $last_id, (int) ( $brow['post_id'] ?? 0 ) );
+			}
+			if ( count( $batch ) < $chunk_size ) {
+				break;
+			}
+		}
 		if ( empty( $rows ) ) {
 			return [
 				'total_nodes'                 => 0,
@@ -577,7 +689,7 @@ class Content_Indexer {
 		global $wpdb;
 		$table         = $this->get_table_name();
 		$updated_rows  = 0;
-		$stopped_early = false;
+		$stopped_early = $stream_stopped_early;
 
 		$reachable_count             = 0;
 		$unreachable_count           = 0;

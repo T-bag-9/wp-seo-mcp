@@ -12,6 +12,7 @@ use WP_SEO_MCP\Adapters\Native_Adapter;
 use WP_SEO_MCP\Adapters\Null_Redirect_Adapter;
 use WP_SEO_MCP\Adapters\Redirect_Adapter_Interface;
 use WP_SEO_MCP\Adapters\SEO_Adapter_Interface;
+use WP_SEO_MCP\Helpers\Content_Quality_Analyzer;
 use WP_SEO_MCP\Helpers\Path_Normalizer;
 use WP_SEO_MCP\Security\Audit_Logger;
 use WP_SEO_MCP\Security\Guard;
@@ -25,7 +26,7 @@ class Report_Generator {
 
 	public const BRANDING_OPTION_KEY = 'wp_seo_mcp_report_branding';
 
-	public const ALLOWED_TYPES   = [ 'executive_health', 'change_impact', 'internal_links', 'handover_pack' ];
+	public const ALLOWED_TYPES   = [ 'executive_health', 'change_impact', 'internal_links', 'handover_pack', 'measure_batch_impact', 'seo_performance_executive' ];
 	public const ALLOWED_FORMATS = [ 'json', 'html', 'csv' ];
 
 	private Guard $guard;
@@ -166,6 +167,17 @@ class Report_Generator {
 				$data = $this->build_handover_pack_data( $days, $limit );
 				break;
 
+			case 'measure_batch_impact':
+				$data = $this->build_batch_impact_data( $options );
+				if ( is_wp_error( $data ) ) {
+					return $data;
+				}
+				break;
+
+			case 'seo_performance_executive':
+				$data = $this->build_seo_performance_executive_data( $days );
+				break;
+
 			default:
 				return new WP_Error( 'mcp_invalid_report_type', 'Unsupported report_type.' );
 		}
@@ -272,15 +284,20 @@ class Report_Generator {
 		$safe_conn  = $this->sanitize_connection_status( is_array( $raw_conn ) ? $raw_conn : [] );
 
 		$risk_flags = [];
+		$exec_score = 100;
 		if ( count( $detected ) > 1 ) {
 			$risk_flags[] = 'multiple_seo_plugins_active';
+			$exec_score  -= 25;
 		}
 		if ( '0' === (string) get_option( 'blog_public', '1' ) ) {
 			$risk_flags[] = 'site_discourages_search_engines';
+			$exec_score  -= 40;
 		}
 		if ( $counts['pending'] > 0 ) {
 			$risk_flags[] = 'pending_staging_approvals';
+			$exec_score  -= 10;
 		}
+		$exec_score = max( 0, min( 100, $exec_score ) );
 
 		return [
 			'lookback_days'     => $days,
@@ -289,6 +306,9 @@ class Report_Generator {
 			'active_adapter'    => $this->adapter->get_provider_name(),
 			'detected_plugins'  => $detected,
 			'redirect_provider' => $this->redirect_adapter->get_provider_name(),
+			'health_score'      => $exec_score,
+			'health_grade'      => Content_Quality_Analyzer::score_to_grade( $exec_score ),
+			'grade_disclaimer'  => Content_Quality_Analyzer::SCORE_DISCLAIMER,
 			'risk_flags'        => $risk_flags,
 			'operations_counts' => $counts,
 			'index_status'      => $index_status,
@@ -467,9 +487,11 @@ class Report_Generator {
 			'wp_locale'      => function_exists( 'get_locale' ) ? (string) get_locale() : 'en_US',
 			'plugin_version' => defined( 'WP_SEO_MCP_VERSION' ) ? WP_SEO_MCP_VERSION : '2.6.0',
 			'db_version'     => defined( 'WP_SEO_MCP_DB_VERSION' ) ? WP_SEO_MCP_DB_VERSION : '2.3.0',
-			'status'         => $status,
-			'health_score'   => $score,
-			'lookback_days'  => $days,
+			'status'           => $status,
+			'health_score'     => $score,
+			'health_grade'     => Content_Quality_Analyzer::score_to_grade( $score ),
+			'grade_disclaimer' => Content_Quality_Analyzer::SCORE_DISCLAIMER,
+			'lookback_days'    => $days,
 			'fleet_bridge'   => [
 				'supported_connectors' => [ 'agency_hub', 'mainwp' ],
 				'hooks'                => [
@@ -858,6 +880,20 @@ class Report_Generator {
 					(string) ( $o['outbound_count'] ?? 0 ),
 				];
 			}
+		} elseif ( 'seo_performance_executive' === $report_type ) {
+			$exec = (array) ( $data['seo_executive'] ?? [] );
+			$env  = (array) ( $data['server_environment'] ?? [] );
+			$db   = (array) ( $data['database_health'] ?? [] );
+			$rows[] = [ 'metric', 'value' ];
+			$rows[] = [ 'seo_health_score', (string) ( $exec['health_score'] ?? 0 ) ];
+			$rows[] = [ 'seo_health_grade', (string) ( $exec['health_grade'] ?? '' ) ];
+			$rows[] = [ 'php_version', (string) ( $env['php']['version'] ?? '' ) ];
+			$rows[] = [ 'opcache_enabled', ! empty( $env['opcache']['enabled'] ) ? 'yes' : 'no' ];
+			$rows[] = [ 'object_cache_active', ! empty( $env['object_cache']['active'] ) ? 'yes' : 'no' ];
+			$rows[] = [ 'autoload_kb', (string) ( $db['autoload']['total_kb'] ?? 0 ) ];
+			$rows[] = [ 'autoload_status', (string) ( $db['autoload']['status'] ?? '' ) ];
+			$rows[] = [ 'timeline_events', (string) ( $data['changes_timeline']['timeline_count'] ?? 0 ) ];
+			$rows[] = [ 'probable_regression_triggers', (string) count( (array) ( $data['changes_timeline']['probable_change_triggers'] ?? [] ) ) ];
 		} elseif ( 'handover_pack' === $report_type ) {
 			$exec    = (array) ( $data['executive_health'] ?? [] );
 			$ops     = (array) ( $exec['operations_counts'] ?? [] );
@@ -880,9 +916,34 @@ class Report_Generator {
 				$rows[] = [ 'gsc_impressions', (string) ( $exec['gsc_period_totals']['impressions'] ?? 0 ) ];
 				$rows[] = [ 'gsc_ctr_percent', (string) ( $exec['gsc_period_totals']['ctr_percent'] ?? 0 ) ];
 			}
+		} elseif ( 'measure_batch_impact' === $report_type ) {
+			$rows[] = [ 'post_id', 'verdict', 'before_clicks', 'after_clicks', 'before_impressions', 'after_impressions', 'before_ctr', 'after_ctr', 'before_position', 'after_position', 'relative_clicks_delta_pct', 'recommended_action' ];
+			$rec    = (string) ( $data['recommended_action'] ?? 'keep' );
+			foreach ( (array) ( $data['pages'] ?? [] ) as $pg ) {
+				$pb     = is_array( $pg['before'] ?? null ) ? $pg['before'] : [];
+				$pa     = is_array( $pg['after'] ?? null ) ? $pg['after'] : [];
+				$cmp    = is_array( $pg['baseline_adjusted'] ?? null ) ? $pg['baseline_adjusted'] : [];
+				$rows[] = [
+					(string) ( $pg['post_id'] ?? '' ),
+					(string) ( $pg['verdict'] ?? 'neutral' ),
+					(string) ( $pb['clicks'] ?? 0 ),
+					(string) ( $pa['clicks'] ?? 0 ),
+					(string) ( $pb['impressions'] ?? 0 ),
+					(string) ( $pa['impressions'] ?? 0 ),
+					(string) ( $pb['ctr'] ?? 0.0 ),
+					(string) ( $pa['ctr'] ?? 0.0 ),
+					(string) ( $pb['position'] ?? 0.0 ),
+					(string) ( $pa['position'] ?? 0.0 ),
+					(string) ( $cmp['relative_clicks_delta_pct'] ?? 0.0 ),
+					$rec,
+				];
+			}
 		} else {
 			$rows[] = [ 'metric', 'value' ];
 			$rows[] = [ 'lookback_days', (string) ( $data['lookback_days'] ?? 30 ) ];
+			$rows[] = [ 'health_score', (string) ( $data['health_score'] ?? 100 ) ];
+			$rows[] = [ 'health_grade', (string) ( $data['health_grade'] ?? 'A+' ) ];
+			$rows[] = [ 'grade_disclaimer', (string) ( $data['grade_disclaimer'] ?? Content_Quality_Analyzer::SCORE_DISCLAIMER ) ];
 			$rows[] = [ 'active_adapter', (string) ( $data['active_adapter'] ?? '' ) ];
 			$rows[] = [ 'execution_mode', (string) ( $data['execution_mode'] ?? '' ) ];
 			$rows[] = [ 'blog_public', (string) ( $data['blog_public'] ?? '1' ) ];
@@ -937,19 +998,25 @@ class Report_Generator {
 			'executive_health' => 'گزارش سلامت فنی و عملکرد سئو (Executive Health)',
 			'change_impact'    => 'گزارش تغییرات اعمال‌شده و اثر سئو (Change Impact)',
 			'internal_links'   => 'گزارش سلامت لینک‌سازی داخلی (Internal Links)',
-			'handover_pack'    => 'بسته تحویل آژانسی سئو (Agency Handover Pack)',
+			'handover_pack'             => 'بسته تحویل آژانسی سئو (Agency Handover Pack)',
+			'seo_performance_executive' => 'گزارش تلفیقی سئو و سرعت (SEO + Performance Executive)',
 		];
 		$report_title = $titles[ $report_type ] ?? 'SEO Report';
 
 		$body_html = '';
 		if ( 'executive_health' === $report_type ) {
 			$ops       = (array) ( $data['operations_counts'] ?? [] );
+			$grade     = (string) ( $data['health_grade'] ?? Content_Quality_Analyzer::score_to_grade( (int) ( $data['health_score'] ?? 100 ) ) );
+			$h_score   = (int) ( $data['health_score'] ?? 100 );
+			$disc      = (string) ( $data['grade_disclaimer'] ?? Content_Quality_Analyzer::SCORE_DISCLAIMER );
 			$body_html = '<div class="grid">'
+				. '<div class="kpi"><span>گرید سلامت</span><strong>' . esc_html( sprintf( '%s (%d/100)', $grade, $h_score ) ) . '</strong></div>'
 				. '<div class="kpi"><span>افزونه سئو</span><strong>' . esc_html( strtoupper( (string) ( $data['active_adapter'] ?? '' ) ) ) . '</strong></div>'
 				. '<div class="kpi"><span>تغییرات اعمال‌شده</span><strong>' . esc_html( (string) ( $ops['applied'] ?? 0 ) ) . '</strong></div>'
 				. '<div class="kpi"><span>صف تایید</span><strong>' . esc_html( (string) ( $ops['pending'] ?? 0 ) ) . '</strong></div>'
 				. '<div class="kpi"><span>بازگشت‌خورده</span><strong>' . esc_html( (string) ( $ops['reverted'] ?? 0 ) ) . '</strong></div>'
-				. '</div>';
+				. '</div>'
+				. '<p class="muted" style="font-size:12px;color:#64748b;margin-top:6px;">' . esc_html( $disc ) . '</p>';
 
 			if ( is_array( $data['gsc_period_totals'] ?? null ) ) {
 				$g = $data['gsc_period_totals'];
@@ -985,6 +1052,20 @@ class Report_Generator {
 				. ( '' !== $rows_html ? $rows_html : '<tr><td colspan="6">تغییری در این بازه ثبت نشده است.</td></tr>' )
 				. '</tbody></table>'
 				. '<p class="muted" style="margin-top:10px;font-size:12px;">' . esc_html( $attr_note ) . '</p>';
+		} elseif ( 'seo_performance_executive' === $report_type ) {
+			$exec      = (array) ( $data['seo_executive'] ?? [] );
+			$env       = (array) ( $data['server_environment'] ?? [] );
+			$db        = (array) ( $data['database_health'] ?? [] );
+			$cache     = (array) ( $data['cache_stack'] ?? [] );
+			$timeline  = (array) ( $data['changes_timeline'] ?? [] );
+			$body_html = '<div class="grid">'
+				. '<div class="kpi"><span>گرید سلامت سئو</span><strong>' . esc_html( sprintf( '%s (%d/100)', (string) ( $exec['health_grade'] ?? '' ), (int) ( $exec['health_score'] ?? 0 ) ) ) . '</strong></div>'
+				. '<div class="kpi"><span>نسخه PHP</span><strong>' . esc_html( (string) ( $env['php']['version'] ?? '' ) ) . '</strong></div>'
+				. '<div class="kpi"><span>Autoload (KB)</span><strong>' . esc_html( (string) ( $db['autoload']['total_kb'] ?? 0 ) . ' (' . (string) ( $db['autoload']['status'] ?? '' ) . ')' ) . '</strong></div>'
+				. '<div class="kpi"><span>کش فعال</span><strong>' . esc_html( ! empty( $cache['active_page_caches'] ) ? implode( ', ', (array) $cache['active_page_caches'] ) : 'none' ) . '</strong></div>'
+				. '<div class="kpi"><span>رویدادهای تغییر</span><strong>' . esc_html( (string) ( $timeline['timeline_count'] ?? 0 ) ) . '</strong></div>'
+				. '<div class="kpi"><span>محرک‌های احتمالی افت</span><strong>' . esc_html( (string) count( (array) ( $timeline['probable_change_triggers'] ?? [] ) ) ) . '</strong></div>'
+				. '</div>';
 		} elseif ( 'handover_pack' === $report_type ) {
 			$exec      = (array) ( $data['executive_health'] ?? [] );
 			$ops       = (array) ( $exec['operations_counts'] ?? [] );
@@ -1097,6 +1178,22 @@ class Report_Generator {
 	 *
 	 * @return array<string, mixed>
 	 */
+	private function build_seo_performance_executive_data( int $days ): array {
+		$exec     = $this->build_executive_health_data( $days );
+		$server   = new \WP_SEO_MCP\Performance\Perf_Server_Auditor();
+		$cache    = new \WP_SEO_MCP\Performance\Perf_Cache_Bridge();
+		$watchdog = new \WP_SEO_MCP\Performance\Perf_Watchdog_Correlator( $this->logger, new Snapshot_Store(), $this->gsc_store );
+
+		return [
+			'window_days'        => $days,
+			'seo_executive'      => $exec,
+			'server_environment' => $server->audit_environment(),
+			'database_health'    => $server->audit_database_health( 10 ),
+			'cache_stack'        => $cache->detect_cache_stack(),
+			'changes_timeline'   => $watchdog->correlate_changes( [ 'days' => $days, 'limit' => 15 ] ),
+		];
+	}
+
 	private function build_handover_pack_data( int $days, int $limit ): array {
 		$exec   = $this->build_executive_health_data( $days );
 		$impact = $this->build_change_impact_data( $days, min( 25, $limit ) );
@@ -1118,6 +1215,140 @@ class Report_Generator {
 			'internal_links'   => $links,
 			'pending_batches'  => $batches,
 			'handover_ready'   => true,
+		];
+	}
+
+	/**
+	 * Measure Before/After GSC impact (site-baseline normalized) for an applied batch_id or log_id.
+	 *
+	 * @param array<string, mixed> $options
+	 * @return array<string, mixed>|WP_Error
+	 */
+	private function build_batch_impact_data( array $options ) {
+		$batch_id    = isset( $options['batch_id'] ) && is_string( $options['batch_id'] ) ? sanitize_key( $options['batch_id'] ) : '';
+		$log_id      = isset( $options['log_id'] ) ? (int) $options['log_id'] : 0;
+		$window_days = max( 7, min( 60, (int) ( $options['window_days'] ?? 14 ) ) );
+
+		$logs = [];
+		if ( '' !== $batch_id ) {
+			$logs = $this->logger->get_logs_by_batch( $batch_id, Audit_Logger::STATUS_APPLIED );
+		} elseif ( $log_id > 0 ) {
+			$single = $this->logger->get_log( $log_id );
+			if ( is_array( $single ) && Audit_Logger::STATUS_APPLIED === ( $single['status'] ?? '' ) ) {
+				$logs = [ $single ];
+			}
+		} else {
+			return new WP_Error( 'mcp_missing_param', 'batch_id or log_id is required for measure_batch_impact.' );
+		}
+
+		if ( empty( $logs ) ) {
+			return new WP_Error( 'mcp_no_applied_logs', 'No applied mutation logs found for the specified batch_id or log_id.' );
+		}
+
+		$applied_ts = 0;
+		$post_ids   = [];
+		$log_ids    = [];
+		foreach ( $logs as $row ) {
+			$log_ids[] = (int) ( $row['id'] ?? 0 );
+			$pid       = (int) ( $row['post_id'] ?? 0 );
+			if ( $pid > 0 && ! in_array( $pid, $post_ids, true ) ) {
+				$post_ids[] = $pid;
+			}
+			$ts = strtotime( (string) ( $row['created_at'] ?? '' ) );
+			if ( false !== $ts && ( 0 === $applied_ts || $ts < $applied_ts ) ) {
+				$applied_ts = $ts;
+			}
+		}
+
+		if ( $applied_ts <= 0 ) {
+			$applied_ts = time() - ( $window_days * 86400 );
+		}
+
+		$before_start = gmdate( 'Y-m-d', $applied_ts - ( $window_days * 86400 ) );
+		$before_end   = gmdate( 'Y-m-d', $applied_ts - 86400 );
+		$after_start  = gmdate( 'Y-m-d', $applied_ts + 86400 );
+		$after_end    = gmdate( 'Y-m-d', min( time(), $applied_ts + ( $window_days * 86400 ) ) );
+
+		$site_before = $this->sum_gsc_page_rows( $before_start, $before_end, 0 );
+		$site_after  = $this->sum_gsc_page_rows( $after_start, $after_end, 0 );
+
+		$pages       = [];
+		$regressions = 0;
+		$lifts       = 0;
+
+		foreach ( array_slice( $post_ids, 0, 20 ) as $pid ) {
+			$pb  = $this->sum_gsc_page_rows( $before_start, $before_end, $pid );
+			$pa  = $this->sum_gsc_page_rows( $after_start, $after_end, $pid );
+			$cmp = Content_Decay_Engine::evaluate_site_baseline_metrics( $pb, $pa, $site_before, $site_after );
+
+			$rel_click_pct = (float) ( $cmp['relative_clicks_delta_pct'] ?? 0.0 );
+			$verdict       = 'neutral';
+			if ( $rel_click_pct >= 10.0 ) {
+				$verdict = 'positive_lift';
+				$lifts++;
+			} elseif ( $rel_click_pct <= -15.0 && ( $pb['clicks'] ?? 0 ) >= 5 ) {
+				$verdict = 'regression_alert';
+				$regressions++;
+			}
+
+			$pages[] = [
+				'post_id'            => $pid,
+				'before'             => $pb,
+				'after'              => $pa,
+				'baseline_adjusted'  => $cmp,
+				'verdict'            => $verdict,
+			];
+		}
+
+		return [
+			'batch_id'           => $batch_id,
+			'log_ids'            => $log_ids,
+			'window_days'        => $window_days,
+			'before_range'       => [ $before_start, $before_end ],
+			'after_range'        => [ $after_start, $after_end ],
+			'gsc_store_available'=> null !== $this->gsc_store,
+			'positive_lifts'     => $lifts,
+			'regression_alerts'  => $regressions,
+			'recommended_action' => $regressions > 0 ? 'rollback' : 'keep',
+			'pages'              => $pages,
+		];
+	}
+
+	/**
+	 * @return array{clicks: int, impressions: int, ctr: float, position: float}
+	 */
+	private function sum_gsc_page_rows( string $start_date, string $end_date, int $post_id ): array {
+		if ( null === $this->gsc_store || $start_date > $end_date ) {
+			return [ 'clicks' => 0, 'impressions' => 0, 'ctr' => 0.0, 'position' => 0.0 ];
+		}
+
+		$rows = $this->gsc_store->query_metrics(
+			[
+				'dimension_type' => 'page',
+				'start_date'     => $start_date,
+				'end_date'       => $end_date,
+				'post_id'        => $post_id,
+				'limit'          => 200,
+			]
+		);
+
+		$clicks = 0;
+		$impr   = 0;
+		$pos_w  = 0.0;
+		foreach ( $rows as $r ) {
+			$c       = (int) ( $r['clicks'] ?? 0 );
+			$i       = (int) ( $r['impressions'] ?? 0 );
+			$p       = (float) ( $r['position'] ?? 0.0 );
+			$clicks += $c;
+			$impr   += $i;
+			$pos_w  += $p * max( 1, $i );
+		}
+
+		return [
+			'clicks'      => $clicks,
+			'impressions' => $impr,
+			'ctr'         => $impr > 0 ? round( ( $clicks / $impr ) * 100, 2 ) : 0.0,
+			'position'    => $impr > 0 ? round( $pos_w / $impr, 1 ) : 0.0,
 		];
 	}
 }

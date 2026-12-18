@@ -124,7 +124,10 @@ class Mutation_Bus {
 		}
 
 		if ( method_exists( $handler, 'verify_written_state' ) ) {
-			return (array) $handler->verify_written_state( $post_id, $field_key, $expected_new_value );
+			$ver = (array) $handler->verify_written_state( $post_id, $field_key, $expected_new_value );
+			if ( 'unverifiable' !== ( $ver['status'] ?? '' ) || null === $pre_apply_hash || '' === $pre_apply_hash ) {
+				return $ver;
+			}
 		}
 
 		if ( null !== $pre_apply_hash && '' !== $pre_apply_hash ) {

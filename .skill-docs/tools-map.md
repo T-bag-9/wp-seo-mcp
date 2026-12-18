@@ -1,6 +1,20 @@
 # WP SEO MCP - MCP Tools Skeletons (23 Tools)
 
-> Auto-generated on 2026-12-11 16:50:29 UTC (24 files).
+> Auto-generated on 2026-12-18 19:28:28 UTC (34 files).
+
+## `includes/tools/class-tool-assets-lcp.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Tools;
+/** Consolidated read-only MCP tool for LCP/CLS HTML audit, plugin/theme/3p asset attribution, */
+class Tool_Assets_LCP {
+    public function __construct(Guard $guard, ?Perf_LCP_Media_Engine $engine = null);
+    public function register(Tool_Registry $registry): void;
+    public function handle(array $args);
+}
+```
+
+---
 
 ## `includes/tools/class-tool-audit-posts.php` [SKELETON]
 
@@ -28,15 +42,52 @@ class Tool_Bulk_Operations {
 
 ---
 
+## `includes/tools/class-tool-classic-html.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Tools;
+class Tool_Classic_HTML {
+    public function __construct(Guard $guard, Audit_Logger $logger);
+    public function register(Tool_Registry $registry): void;
+    public function handle(array $args);
+}
+```
+
+---
+
+## `includes/tools/class-tool-competitor-intelligence.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Tools;
+class Tool_Competitor_Intelligence {
+    public function __construct(Guard $guard, Competitor_Intelligence_Engine $engine);
+    public function register(Tool_Registry $registry): void;
+    public function handle(array $args);
+}
+```
+
+---
+
 ## `includes/tools/class-tool-cwv.php` [SKELETON]
 
 ```php
 namespace WP_SEO_MCP\Tools;
 class Tool_CWV {
+    public const PSI_TIMEOUT_SEC = 8;
+    public const PSI_OPTION_KEY = 'wp_seo_mcp_byok_psi';
+    public const PSI_VAULT_CONTEXT = 'byok-psi-v1';
     public const HISTORY_OPTION_KEY = 'wp_seo_mcp_cwv_history';
-    public function __construct(Guard $guard);
+    public function __construct(Guard $guard, ?Snapshot_Store $snapshots = null);
+    /** Encrypt and save a Google PageSpeed Insights API key in Secret_Vault. */
+    public static function save_api_key(string $api_key);
+    public static function delete_api_key(): void;
+    public static function get_api_key_status(): array;
+    /** Resolve PSI API key from Secret_Vault first, with backward-compatible fallback to WP_SEO_MCP_PSI_API_KEY. */
+    public static function resolve_api_key(): string;
     public function register(Tool_Registry $registry): void;
     public function handle(array $args);
+    /** Direct Chrome UX Report (CrUX) API query for fast real-user 28-day p75 field metrics. */
+    public function get_crux_field_data(array $args, string $strategy = 'mobile');
     public function get_page_vitals(array $args, string $strategy = 'mobile');
     /** ثبت اسنپ‌شات تاریخ‌دار CWV با تفکیک دقیق داده‌های Field (CrUX) و Lab (Lighthouse). */
     public function record_history_snapshot(array $summary, int $post_id = 0, ?string $recorded_at = null): void;
@@ -54,6 +105,19 @@ class Tool_CWV {
 namespace WP_SEO_MCP\Tools;
 class Tool_Diagnose_Page {
     public function __construct(SEO_Adapter_Interface $adapter, Guard $guard, ?Content_Indexer $indexer = null, ?GSC_Store $gsc_store = null);
+    public function register(Tool_Registry $registry): void;
+    public function handle(array $args);
+}
+```
+
+---
+
+## `includes/tools/class-tool-editable-surfaces.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Tools;
+class Tool_Editable_Surfaces {
+    public function __construct(Guard $guard, SEO_Adapter_Interface $adapter);
     public function register(Tool_Registry $registry): void;
     public function handle(array $args);
 }
@@ -162,6 +226,19 @@ class Tool_Internal_Links_Manager {
 
 ---
 
+## `includes/tools/class-tool-keyword-research.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Tools;
+class Tool_Keyword_Research {
+    public function __construct(Guard $guard, Keyword_Intelligence_Engine $engine, ?BYOK_Provider_Manager $byok_manager = null);
+    public function register(Tool_Registry $registry): void;
+    public function handle(array $args);
+}
+```
+
+---
+
 ## `includes/tools/class-tool-links.php` [SKELETON]
 
 ```php
@@ -189,6 +266,60 @@ class Tool_Media_Alt {
 
 ---
 
+## `includes/tools/class-tool-optimization-bundle.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Tools;
+class Tool_Optimization_Bundle {
+    public function __construct(Guard $guard, Optimization_Bundle_Compiler $compiler);
+    public function register(Tool_Registry $registry): void;
+    public function handle(array $args);
+}
+```
+
+---
+
+## `includes/tools/class-tool-performance-health.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Tools;
+/** Consolidated read-only MCP tool for server/PHP/OPcache, database autoload/bloat, */
+class Tool_Performance_Health {
+    public function __construct(Guard $guard, ?Perf_Server_Auditor $server_auditor = null, ?Perf_Cache_Bridge $cache_bridge = null, ?Snapshot_Store $snapshots = null, ?Audit_Logger $logger = null, ?GSC_Store $gsc_store = null, ?Webhook_Dispatcher $webhooks = null);
+    public function register(Tool_Registry $registry): void;
+    public function handle(array $args);
+}
+```
+
+---
+
+## `includes/tools/class-tool-performance-manager.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Tools;
+/** Consolidated write MCP tool for opt-in frontend performance runtime tweaks, */
+class Tool_Performance_Manager {
+    public function __construct(Guard $guard, Audit_Logger $logger);
+    public function register(Tool_Registry $registry): void;
+    public function handle(array $args);
+}
+```
+
+---
+
+## `includes/tools/class-tool-post-core-text.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Tools;
+class Tool_Post_Core_Text {
+    public function __construct(Guard $guard, Audit_Logger $logger);
+    public function register(Tool_Registry $registry): void;
+    public function handle(array $args);
+}
+```
+
+---
+
 ## `includes/tools/class-tool-redirects.php` [SKELETON]
 
 ```php
@@ -210,6 +341,8 @@ class Tool_Rendered_Content {
     public function __construct(Guard $guard, SEO_Adapter_Interface $adapter);
     public function register(Tool_Registry $registry): void;
     public function handle(array $args);
+    /** Audit Persian orthography and propose lossless HTML-safe fixes for a post. */
+    public function audit_persian_orthography(int $post_id);
     public function audit_page(int $post_id, bool $force_refresh = false, string $scope = 'main');
     /** ممیزی آمادگی استناد AI (Citation-Readiness) روی HTML رندرشده صفحه. */
     public function audit_citation_readiness(int $post_id, bool $force_refresh = false, string $scope = 'main');
@@ -280,7 +413,24 @@ class Tool_SEO_Controls {
 namespace WP_SEO_MCP\Tools;
 class Tool_Site_Health {
     public const LLMS_OPTION_KEY = Llms_Runtime::OPTION_KEY;
-    public function __construct(Guard $guard, SEO_Adapter_Interface $adapter, Audit_Logger $logger, ?Redirect_Adapter_Interface $redirect_adapter = null);
+    public function __construct(Guard $guard, SEO_Adapter_Interface $adapter, Audit_Logger $logger, ?Redirect_Adapter_Interface $redirect_adapter = null, ?Content_Indexer $indexer = null, ?GSC_Store $gsc_store = null);
+    public function register(Tool_Registry $registry): void;
+    public function handle(array $args);
+}
+```
+
+---
+
+## `includes/tools/class-tool-site-meta-text.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Tools;
+class Tool_Site_Meta_Text {
+    public function __construct(Guard $guard, Audit_Logger $logger, ?SEO_Adapter_Interface $adapter = null);
+    /** Sanitize and enforce security blocklist on custom meta key allowlist. */
+    public static function sanitize_meta_key_allowlist($raw): array;
+    public static function get_allowed_custom_meta_keys(): array;
+    public static function is_meta_key_allowed(string $meta_key): bool;
     public function register(Tool_Registry $registry): void;
     public function handle(array $args);
 }

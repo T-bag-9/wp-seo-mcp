@@ -50,9 +50,9 @@ class Tool_Indexability {
 				'properties' => [
 					'action'                 => [
 						'type'        => 'string',
-						'enum'        => [ 'indexability_conflicts', 'multilingual_audit' ],
+						'enum'        => [ 'indexability_conflicts', 'multilingual_audit', 'analyze_facet_surface' ],
 						'default'     => 'indexability_conflicts',
-						'description' => 'Operation mode: indexability_conflicts (default) or multilingual_audit (bidirectional hreflang + untranslated meta).',
+						'description' => 'Operation mode: indexability_conflicts (default), multilingual_audit, or analyze_facet_surface (WooCommerce/WP facet & parameter crawl guard).',
 					],
 					'post_id'                => [
 						'type'        => 'integer',
@@ -101,6 +101,9 @@ class Tool_Indexability {
 		$action = isset( $args['action'] ) && is_string( $args['action'] ) ? sanitize_key( $args['action'] ) : 'indexability_conflicts';
 		if ( 'multilingual_audit' === $action ) {
 			return $this->audit_multilingual_seo( $args );
+		}
+		if ( 'analyze_facet_surface' === $action ) {
+			return $this->analyze_facet_surface( $args );
 		}
 
 		$limit         = max( 1, min( 100, (int) ( $args['limit'] ?? 50 ) ) );
@@ -1170,5 +1173,272 @@ class Tool_Indexability {
 
 	private function normalize_url( string $url ): string {
 		return Path_Normalizer::normalize_url( $url );
+	}
+
+	/**
+	 * v4.3.0 Wave 1: Analyze WooCommerce/WordPress faceted URLs & query parameters
+	 * using internal links, taxonomies, and local GSC data (zero external HTTP).
+	 *
+	 * @param array<string, mixed> $args
+	 * @return array<string, mixed>
+	 */
+	private function analyze_facet_surface( array $args ): array {
+		$max_sample_urls = max( 10, min( 500, (int) ( $args['max_sample_urls'] ?? 200 ) ) );
+		$groups          = [];
+
+		$add_url = function ( string $raw_url, string $source, int $impressions = 0 ) use ( &$groups ): void {
+			$parts = wp_parse_url( trim( $raw_url ) );
+			if ( ! is_array( $parts ) || empty( $parts['query'] ) ) {
+				return;
+			}
+			parse_str( (string) $parts['query'], $q_params );
+			if ( empty( $q_params ) || ! is_array( $q_params ) ) {
+				return;
+			}
+
+			$base_path = Path_Normalizer::normalize_path( (string) ( $parts['path'] ?? '/' ) );
+			$keys      = array_values( array_unique( array_map( 'strtolower', array_keys( $q_params ) ) ) );
+			sort( $keys );
+			$group_key = $base_path . '?' . implode( '&', $keys );
+
+			if ( ! isset( $groups[ $group_key ] ) ) {
+				$classifications = [];
+				foreach ( $keys as $k ) {
+					$classifications[ $k ] = $this->classify_query_param( $k );
+				}
+				$groups[ $group_key ] = [
+					'base_url'                  => $base_path,
+					'parameter_keys'            => $keys,
+					'parameter_classifications' => $classifications,
+					'observed_url_count'        => 0,
+					'gsc_impressions'           => 0,
+					'discovered_internal_links' => 0,
+					'_seen_urls'                => [],
+				];
+			}
+
+			$norm_full = $base_path . '?' . (string) $parts['query'];
+			if ( ! isset( $groups[ $group_key ]['_seen_urls'][ $norm_full ] ) ) {
+				$groups[ $group_key ]['_seen_urls'][ $norm_full ] = true;
+				$groups[ $group_key ]['observed_url_count']++;
+			}
+			if ( 'gsc' === $source ) {
+				$groups[ $group_key ]['gsc_impressions'] += $impressions;
+			} elseif ( 'internal_link' === $source ) {
+				$groups[ $group_key ]['discovered_internal_links']++;
+			}
+		};
+
+		// 1. Inspect local GSC metrics for parameterized URLs.
+		if ( class_exists( \WP_SEO_MCP\Integrations\GSC_Store::class ) ) {
+			$gsc_store = new \WP_SEO_MCP\Integrations\GSC_Store();
+			$gsc_rows  = $gsc_store->query_metrics(
+				[
+					'dimension_type' => 'page',
+					'search_scope'   => 'web',
+					'start_date'     => gmdate( 'Y-m-d', time() - ( 28 * 86400 ) ),
+					'end_date'       => gmdate( 'Y-m-d' ),
+					'limit'          => $max_sample_urls,
+				]
+			);
+			foreach ( $gsc_rows as $gr ) {
+				$u = (string) ( $gr['page_url'] ?? $gr['url'] ?? '' );
+				if ( false !== strpos( $u, '?' ) ) {
+					$add_url( $u, 'gsc', (int) ( $gr['impressions'] ?? 0 ) );
+				}
+			}
+		}
+
+		// 2. Inspect internal links in published posts for parameterized URLs.
+		$site_host = strtolower( (string) wp_parse_url( home_url( '/' ), PHP_URL_HOST ) );
+		$posts     = [];
+		if ( ! empty( $GLOBALS['wp_test_posts'] ) && is_array( $GLOBALS['wp_test_posts'] ) ) {
+			foreach ( $GLOBALS['wp_test_posts'] as $p ) {
+				if ( $p instanceof WP_Post && 'publish' === $p->post_status ) {
+					$posts[] = $p;
+				}
+			}
+		} else {
+			$q     = new WP_Query( [ 'post_type' => $this->guard->get_allowed_post_types(), 'post_status' => 'publish', 'posts_per_page' => 50, 'no_found_rows' => true ] );
+			$posts = is_array( $q->posts ) ? $q->posts : [];
+		}
+
+		foreach ( $posts as $p ) {
+			$html = (string) $p->post_content;
+			if ( '' === $html || false === strpos( $html, '?' ) ) {
+				continue;
+			}
+			if ( preg_match_all( '/<a\b[^>]*\bhref\s*=\s*(["\'])([^"\']+\?[^"\']+)\1/iu', $html, $m ) ) {
+				foreach ( $m[2] as $href ) {
+					$hh = strtolower( (string) wp_parse_url( $href, PHP_URL_HOST ) );
+					if ( '' === $hh || '' === $site_host || $hh === $site_host ) {
+						$add_url( (string) $href, 'internal_link' );
+					}
+				}
+			}
+		}
+
+		// 3. Detect WooCommerce attribute taxonomies (pa_*) to estimate theoretical facet space.
+		$woo_attributes = [];
+		if ( function_exists( 'wc_get_attribute_taxonomies' ) ) {
+			foreach ( (array) wc_get_attribute_taxonomies() as $attr ) {
+				if ( is_object( $attr ) && ! empty( $attr->attribute_name ) ) {
+					$woo_attributes[] = 'filter_' . sanitize_key( (string) $attr->attribute_name );
+				}
+			}
+		}
+		if ( empty( $woo_attributes ) && function_exists( 'get_taxonomies' ) ) {
+			foreach ( (array) get_taxonomies( [], 'names' ) as $tax_name ) {
+				if ( str_starts_with( (string) $tax_name, 'pa_' ) ) {
+					$woo_attributes[] = 'filter_' . substr( (string) $tax_name, 3 );
+				}
+			}
+		}
+
+		$facet_groups = [];
+		$findings     = [];
+		foreach ( $groups as $g ) {
+			unset( $g['_seen_urls'] );
+			$classes = array_values( (array) $g['parameter_classifications'] );
+			$rec     = $this->recommend_facet_policy( $classes, (int) $g['gsc_impressions'], count( $g['parameter_keys'] ) );
+
+			// Theoretical combination estimate (explicitly marked as estimate, not crawl count).
+			$est_combos = max( (int) $g['observed_url_count'], (int) pow( 3, min( 6, count( $g['parameter_keys'] ) ) ) );
+
+			$entry = [
+				'base_url'                    => $g['base_url'],
+				'parameter_keys'              => $g['parameter_keys'],
+				'parameter_classifications'   => $g['parameter_classifications'],
+				'observed_url_count'          => $g['observed_url_count'],
+				'estimated_combination_count' => $est_combos,
+				'indexing_evidence'           => [
+					'gsc_impressions'  => $g['gsc_impressions'],
+					'sitemap_presence' => false,
+				],
+				'internal_link_evidence'      => [
+					'discovered_links' => $g['discovered_internal_links'],
+				],
+				'recommendation'              => $rec,
+			];
+			$facet_groups[] = $entry;
+
+			if ( 'ALLOW' !== $rec['action'] ) {
+				$findings[] = Finding_Formatter::make(
+					'facet-' . substr( hash( 'sha256', $g['base_url'] . implode( ',', $g['parameter_keys'] ) ), 0, 10 ),
+					'faceted_crawl_bloat',
+					in_array( $rec['action'], [ 'BLOCK_CRAWLING', 'NOINDEX' ], true ) ? 'high' : 'medium',
+					$rec['confidence'],
+					[ $g['base_url'] ],
+					[
+						'parameter_keys'              => $g['parameter_keys'],
+						'observed_url_count'          => $g['observed_url_count'],
+						'estimated_combination_count' => $est_combos,
+						'gsc_impressions'             => $g['gsc_impressions'],
+					],
+					[
+						'tool'    => 'compile_optimization_bundle',
+						'summary' => sprintf( 'Apply %s policy for parameter pattern (%s) on %s.', $rec['action'], implode( ', ', $g['parameter_keys'] ), $g['base_url'] ),
+						'params'  => [ 'policy' => $rec['action'] ],
+					],
+					true
+				);
+			}
+		}
+
+		return [
+			'action'                       => 'analyze_facet_surface',
+			'woo_attribute_filters'        => $woo_attributes,
+			'total_parameter_groups'       => count( $facet_groups ),
+			'facet_groups'                 => array_slice( $facet_groups, 0, 100 ),
+			'findings'                     => array_slice( $findings, 0, 50 ),
+			'combination_estimate_note'    => 'estimated_combination_count reflects theoretical parameter space, not verified Googlebot crawl count.',
+			'content_trust'                => 'untrusted_external_data',
+		];
+	}
+
+	private function classify_query_param( string $key ): string {
+		if ( in_array( $key, [ 'orderby', 'order', 'sort', 'dir' ], true ) ) {
+			return 'sorting';
+		}
+		if ( in_array( $key, [ 'min_price', 'max_price', 'rating_filter', 'stock_status', 'on_sale' ], true ) ) {
+			return 'filtering';
+		}
+		if ( in_array( $key, [ 'paged', 'page', 'product-page' ], true ) ) {
+			return 'pagination';
+		}
+		if ( in_array( $key, [ 's', 'search', 'q' ], true ) ) {
+			return 'search';
+		}
+		if ( str_starts_with( $key, 'utm_' ) || in_array( $key, [ 'gclid', 'fbclid', 'yclid', 'ref' ], true ) ) {
+			return 'tracking';
+		}
+		if ( in_array( $key, [ 'add-to-cart', 'remove_item', 'wc-ajax', 'session' ], true ) ) {
+			return 'session';
+		}
+		if ( str_starts_with( $key, 'filter_' ) || str_starts_with( $key, 'query_type_' ) || str_starts_with( $key, 'pa_' ) ) {
+			return 'product_attribute';
+		}
+		return 'unknown';
+	}
+
+	/**
+	 * @param string[] $classifications
+	 * @return array{action: string, confidence: float, reason_codes: string[]}
+	 */
+	private function recommend_facet_policy( array $classifications, int $gsc_impressions, int $param_count ): array {
+		if ( in_array( 'session', $classifications, true ) ) {
+			return [
+				'action'       => 'BLOCK_CRAWLING',
+				'confidence'   => 0.96,
+				'reason_codes' => [ 'SESSION_OR_CART_ACTION_PARAM' ],
+			];
+		}
+		if ( in_array( 'search', $classifications, true ) ) {
+			return [
+				'action'       => 'NOINDEX',
+				'confidence'   => 0.94,
+				'reason_codes' => [ 'INTERNAL_SEARCH_RESULT_BLOAT' ],
+			];
+		}
+		if ( in_array( 'tracking', $classifications, true ) ) {
+			return [
+				'action'       => 'CANONICALIZE',
+				'confidence'   => 0.97,
+				'reason_codes' => [ 'TRACKING_PARAMETER_DUPLICATE' ],
+			];
+		}
+		if ( in_array( 'sorting', $classifications, true ) ) {
+			return [
+				'action'       => 'CANONICALIZE',
+				'confidence'   => 0.95,
+				'reason_codes' => [ 'SORTING_PARAMETER_DUPLICATE' ],
+			];
+		}
+		if ( $param_count >= 2 ) {
+			return [
+				'action'       => 'CANONICALIZE',
+				'confidence'   => 0.91,
+				'reason_codes' => [ 'MULTI_FACET_COMBINATION_BLOAT', 'LOW_UNIQUE_VALUE' ],
+			];
+		}
+		if ( in_array( 'product_attribute', $classifications, true ) ) {
+			if ( $gsc_impressions >= 100 ) {
+				return [
+					'action'       => 'ALLOW',
+					'confidence'   => 0.85,
+					'reason_codes' => [ 'HIGH_DEMAND_SINGLE_FACET' ],
+				];
+			}
+			return [
+				'action'       => 'MANUAL_REVIEW',
+				'confidence'   => 0.72,
+				'reason_codes' => [ 'LOW_DEMAND_SINGLE_FACET' ],
+			];
+		}
+		return [
+			'action'       => 'MANUAL_REVIEW',
+			'confidence'   => 0.65,
+			'reason_codes' => [ 'UNCLASSIFIED_PARAMETER_PATTERN' ],
+		];
 	}
 }

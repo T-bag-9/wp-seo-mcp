@@ -7,6 +7,7 @@ use WP_Error;
 use WP_SEO_MCP\Helpers\Elementor_DOM_Helper;
 use WP_SEO_MCP\Integrations\Elementor_V2_Service;
 use WP_SEO_MCP\MCP\Tool_Registry;
+use WP_SEO_MCP\Security\Atomic_Lock;
 use WP_SEO_MCP\Security\Audit_Logger;
 use WP_SEO_MCP\Security\Guard;
 
@@ -19,6 +20,7 @@ class Tool_Elementor_Text {
 	private const ALLOWED_TAGS        = [ 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div', 'span', 'p' ];
 	private const LINK_WIDGET_TYPES   = [ 'button', 'heading', 'icon-box', 'image-box' ];
 	private const ATOMIC_TEXT_WIDGETS = [ 'e-heading', 'e-paragraph', 'e-button' ];
+	private const MAX_BATCH_ITEMS     = 20;
 
 	private Guard $guard;
 	private Audit_Logger $logger;
@@ -31,15 +33,15 @@ class Tool_Elementor_Text {
 	public function register( Tool_Registry $registry ): void {
 		$registry->register(
 			'edit_elementor_text',
-			'Lightweight and safe tool to list Elementor text widgets (including read-only Atomic V4 and wd_title), or safely update ONLY text, heading tag, or widget link on classic Elementor widgets with dynamic-tag and edit-lock protection.',
+			'Lightweight and safe tool to list Elementor text widgets (classic, extended, repeaters like accordion/tabs/icon-list/price-table, WoodMart wd_title, and Atomic V4), or safely update ONLY text, heading tag, or widget link with dynamic-tag and edit-lock protection.',
 			[
 				'type'       => 'object',
 				'required'   => [ 'action', 'post_id' ],
 				'properties' => [
-					'action'      => [
+					'action'          => [
 						'type'        => 'string',
-						'enum'        => [ 'list_widgets', 'update_widget', 'update_link', 'update_atomic_widget', 'sync_image_alts' ],
-						'description' => 'Operation: list_widgets (read-only), update_widget, update_link, update_atomic_widget, or sync_image_alts.',
+						'enum'        => [ 'list_widgets', 'update_widget', 'batch_update_widgets', 'update_link', 'update_atomic_widget', 'sync_image_alts' ],
+						'description' => 'Operation: list_widgets (read-only), update_widget, batch_update_widgets (atomic 1..20 widgets), update_link, update_atomic_widget, or sync_image_alts.',
 					],
 					'post_id'     => [
 						'type'        => 'integer',
@@ -60,12 +62,11 @@ class Tool_Elementor_Text {
 					'tag'         => [
 						'type'        => 'string',
 						'enum'        => self::ALLOWED_TAGS,
-						'description' => 'Optional HTML tag for heading/icon-box/image-box/e-heading widgets (h1-h6, div, span, p).',
+						'description' => 'Optional HTML tag for heading/icon-box/image-box/wd_title/call-to-action/animated-headline/accordion/toggle/price-table/e-heading widgets (h1-h6, div, span, p).',
 					],
 					'field'       => [
 						'type'        => 'string',
-						'enum'        => [ 'title_text', 'description_text' ],
-						'description' => 'Target field for multi-field classic widgets (icon-box, image-box).',
+						'description' => 'Target field name for multi-field widgets (e.g. title_text, description_text, subtitle, title, description, button, heading) OR repeater path "<repeater>[<index>].<sub_field>" (e.g. tabs[0].tab_title, icon_list[1].text, features_list[0].item_text).',
 					],
 					'url'         => [
 						'type'        => 'string',
@@ -79,10 +80,27 @@ class Tool_Elementor_Text {
 						'type'        => 'boolean',
 						'description' => 'Add rel="nofollow" to link (for update_link).',
 					],
-					'dry_run'     => [
+					'dry_run'         => [
 						'type'        => 'boolean',
-						'default'     => true,
-						'description' => 'For sync_image_alts: preview changes without writing (default true).',
+						'description' => 'Preview changes without writing. Defaults to true for sync_image_alts and false for batch_update_widgets.',
+					],
+					'items'           => [
+						'type'        => 'array',
+						'description' => 'Array of 1..20 widget update objects for action=batch_update_widgets: [{widget_id, text?, tag?, field?}].',
+						'items'       => [
+							'type'       => 'object',
+							'required'   => [ 'widget_id' ],
+							'properties' => [
+								'widget_id' => [ 'type' => 'string' ],
+								'text'      => [ 'type' => 'string' ],
+								'tag'       => [ 'type' => 'string', 'enum' => self::ALLOWED_TAGS ],
+								'field'     => [ 'type' => 'string' ],
+							],
+						],
+					],
+					'idempotency_key' => [
+						'type'        => 'string',
+						'description' => 'Optional client-supplied idempotency key (max 64 chars) for action=batch_update_widgets to prevent duplicate execution on retries.',
 					],
 				],
 			],
@@ -111,6 +129,10 @@ class Tool_Elementor_Text {
 			return $this->update_widget( $post_id, $args );
 		}
 
+		if ( 'batch_update_widgets' === $action ) {
+			return $this->batch_update_widgets( $post_id, $args );
+		}
+
 		if ( 'update_link' === $action ) {
 			return $this->update_link( $post_id, $args );
 		}
@@ -123,7 +145,7 @@ class Tool_Elementor_Text {
 			return $this->sync_image_alts( $post_id, $args );
 		}
 
-		return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use list_widgets, update_widget, update_link, update_atomic_widget, or sync_image_alts.' );
+		return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use list_widgets, update_widget, batch_update_widgets, update_link, update_atomic_widget, or sync_image_alts.' );
 	}
 
 	/**
@@ -179,8 +201,25 @@ class Tool_Elementor_Text {
 		}
 
 		$has_field       = array_key_exists( 'field', $args );
-		$requested_field = $has_field && is_string( $args['field'] ) ? sanitize_key( $args['field'] ) : '';
+		$requested_field = $has_field && is_string( $args['field'] ) ? trim( $args['field'] ) : '';
 		$current         = $this->logger->read_elementor_widget_state( $post->ID, $widget_id, $requested_field );
+
+		if ( null === $current && '' !== $requested_field ) {
+			$base = $this->logger->read_elementor_widget_state( $post->ID, $widget_id, '' );
+			if ( null !== $base ) {
+				$wtype = (string) $base['widget_type'];
+				if ( ! Elementor_DOM_Helper::is_valid_widget_field( $wtype, $requested_field ) ) {
+					return new WP_Error(
+						'mcp_invalid_widget_field',
+						sprintf( 'Invalid field "%s" for %s widget.', $requested_field, $wtype )
+					);
+				}
+				return new WP_Error(
+					'mcp_repeater_index_out_of_bounds',
+					sprintf( 'Repeater field "%s" index is out of bounds or missing on widget "%s".', $requested_field, $widget_id )
+				);
+			}
+		}
 
 		if ( null === $current ) {
 			return new WP_Error(
@@ -189,21 +228,31 @@ class Tool_Elementor_Text {
 			);
 		}
 
-		$widget_type = (string) $current['widget_type'];
+		$widget_type    = (string) $current['widget_type'];
+		$schema         = Elementor_DOM_Helper::get_widget_schema( $widget_type );
+		$allowed_fields = null !== $schema && is_array( $schema['fields'] ) ? array_keys( $schema['fields'] ) : [];
 
-		if ( in_array( $widget_type, [ 'icon-box', 'image-box' ], true ) ) {
-			if ( $has_field && ! in_array( $requested_field, [ 'title_text', 'description_text' ], true ) ) {
-				return new WP_Error(
-					'mcp_invalid_widget_field',
-					sprintf( 'Invalid field for %s widget. Use "title_text" or "description_text".', $widget_type )
-				);
-			}
-			if ( $has_text && '' === $requested_field ) {
-				return new WP_Error(
-					'mcp_missing_widget_field',
-					sprintf( 'For %s widgets, specify "field" ("title_text" or "description_text") when updating text.', $widget_type )
-				);
-			}
+		if ( $has_field && '' !== $requested_field && ! Elementor_DOM_Helper::is_valid_widget_field( $widget_type, $requested_field ) ) {
+			return new WP_Error(
+				'mcp_invalid_widget_field',
+				sprintf( 'Invalid field for %s widget. Allowed fields: %s.', $widget_type, implode( ', ', $allowed_fields ) )
+			);
+		}
+
+		if ( null !== $schema && ! empty( $schema['require_field_on_text_update'] ) && $has_text && '' === $requested_field ) {
+			$rep_keys = ! empty( $schema['repeaters'] ) && is_array( $schema['repeaters'] ) ? array_keys( $schema['repeaters'] ) : [];
+			$hints    = array_merge( $allowed_fields, array_map( static fn( string $rk ): string => $rk . '[i].sub_field', $rep_keys ) );
+			return new WP_Error(
+				'mcp_missing_widget_field',
+				sprintf( 'For %s widgets, specify "field" (%s) when updating text.', $widget_type, implode( ', ', $hints ) )
+			);
+		}
+
+		if ( $has_text && ! empty( $current['is_caption_locked'] ) ) {
+			return new WP_Error(
+				'mcp_image_caption_locked',
+				'Image widget caption is bound to the Media Library (caption_source=attachment). Edit it via update_media_alt or the Media Library.'
+			);
 		}
 
 		if ( $has_text && ! empty( $current['is_dynamic_text'] ) ) {
@@ -240,7 +289,8 @@ class Tool_Elementor_Text {
 		}
 
 		if ( $has_tag ) {
-			if ( ! in_array( $widget_type, [ 'heading', 'icon-box', 'image-box' ], true ) ) {
+			$tag_key = null !== $schema ? (string) ( $schema['tag_key'] ?? '' ) : '';
+			if ( '' === $tag_key ) {
 				return new WP_Error(
 					'mcp_tag_not_supported',
 					sprintf( 'Widget type "%s" does not support HTML heading tag changes.', $widget_type )
@@ -252,7 +302,8 @@ class Tool_Elementor_Text {
 				return new WP_Error( 'mcp_invalid_tag', 'Allowed tags are h1, h2, h3, h4, h5, h6, div, span, p.' );
 			}
 
-			$old_tag = (string) ( $current['tag'] ?? ( 'heading' === $widget_type ? 'h2' : 'h3' ) );
+			$default_tag = null !== $schema ? (string) ( $schema['default_tag'] ?? 'h2' ) : 'h2';
+			$old_tag     = (string) ( $current['tag'] ?? $default_tag );
 			if ( $clean_tag !== $old_tag ) {
 				$old_payload['tag'] = $old_tag;
 				$new_payload['tag'] = $clean_tag;
@@ -271,7 +322,13 @@ class Tool_Elementor_Text {
 		$old_json = (string) wp_json_encode( $old_payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 		$new_json = (string) wp_json_encode( $new_payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 
-		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM ) ) {
+		$is_global_tpl = in_array( (string) $post->post_type, [ 'elementor_library', 'cms_block' ], true );
+		$risk_level    = $is_global_tpl ? Guard::RISK_HIGH : Guard::RISK_MEDIUM;
+		$blast_info    = $is_global_tpl
+			? \WP_SEO_MCP\Integrations\Elementor_V2_Service::audit_templates_blast_radius( [ 'post', 'page', 'product' ], $post->ID, 30 )
+			: null;
+
+		if ( $this->guard->should_stage_changes( $risk_level, $post_id ) ) {
 			$log_id = $this->logger->record(
 				'edit_elementor_text',
 				$post->ID,
@@ -279,10 +336,10 @@ class Tool_Elementor_Text {
 				$old_json,
 				$new_json,
 				Audit_Logger::STATUS_PENDING,
-				[ 'risk_level' => Guard::RISK_MEDIUM ]
+				[ 'risk_level' => $risk_level ]
 			);
 
-			return [
+			$staged_resp = [
 				'post_id'     => $post->ID,
 				'widget_id'   => $widget_id,
 				'widget_type' => $widget_type,
@@ -291,15 +348,22 @@ class Tool_Elementor_Text {
 				'old_value'   => $old_payload,
 				'new_value'   => $new_payload,
 			];
+			if ( is_array( $blast_info ) ) {
+				$staged_resp['blast_radius'] = (int) ( $blast_info['templates'][0]['used_in_count'] ?? 0 );
+			}
+			return $staged_resp;
 		}
 
-		$exec = $this->logger->execute_live_mutation(
-			'edit_elementor_text',
+		$exec = Atomic_Lock::with_post_lock(
 			$post->ID,
-			'elementor:widget',
-			$old_json,
-			$new_json,
-			[ 'risk_level' => Guard::RISK_MEDIUM ]
+			fn() => $this->logger->execute_live_mutation(
+				'edit_elementor_text',
+				$post->ID,
+				'elementor:widget',
+				$old_json,
+				$new_json,
+				[ 'risk_level' => $risk_level ]
+			)
 		);
 		if ( is_wp_error( $exec ) ) {
 			return $exec;
@@ -314,6 +378,345 @@ class Tool_Elementor_Text {
 			'old_value'    => $old_payload,
 			'new_value'    => $new_payload,
 			'verification' => $exec['verification'],
+		];
+	}
+
+	/**
+	 * ویرایش اتمیک و یک‌باره تا ۲۰ ویجت کلاسیک/قالبی در یک صفحه (All-or-Nothing).
+	 *
+	 * @return array<string, mixed>|WP_Error
+	 */
+	private function batch_update_widgets( int $post_id, array $args ) {
+		$dry_run = ! empty( $args['dry_run'] );
+
+		if ( $dry_run ) {
+			$scope_check = $this->guard->require_scope( 'content_write' );
+			if ( is_wp_error( $scope_check ) ) {
+				return $scope_check;
+			}
+			$post = $this->guard->validate_post_access( $post_id, false );
+			if ( is_wp_error( $post ) ) {
+				return $post;
+			}
+		} else {
+			$post = $this->validate_writable_elementor_post( $post_id, 'content_write' );
+			if ( is_wp_error( $post ) ) {
+				return $post;
+			}
+		}
+
+		$raw_items = isset( $args['items'] ) && is_array( $args['items'] ) ? array_values( $args['items'] ) : [];
+		if ( empty( $raw_items ) ) {
+			return new WP_Error( 'mcp_missing_batch_items', 'Provide a non-empty "items" array (1..20 widgets) for batch_update_widgets.' );
+		}
+		if ( count( $raw_items ) > self::MAX_BATCH_ITEMS ) {
+			return new WP_Error(
+				'mcp_batch_limit_exceeded',
+				sprintf( 'Maximum %d widgets allowed per batch_update_widgets call.', self::MAX_BATCH_ITEMS )
+			);
+		}
+
+		$idempotency_key = isset( $args['idempotency_key'] ) && is_string( $args['idempotency_key'] )
+			? substr( sanitize_text_field( trim( $args['idempotency_key'] ) ), 0, 64 )
+			: '';
+
+		if ( ! $dry_run && '' !== $idempotency_key ) {
+			$existing = $this->logger->find_by_idempotency_key( $idempotency_key );
+			if ( is_array( $existing ) && (int) ( $existing['post_id'] ?? 0 ) === $post->ID && 'elementor:widget_batch' === (string) ( $existing['field_key'] ?? '' ) ) {
+				return [
+					'post_id'           => $post->ID,
+					'status'            => 'duplicate_ignored',
+					'idempotent_replay' => true,
+					'log_id'            => (int) ( $existing['id'] ?? 0 ),
+					'existing_status'   => (string) ( $existing['status'] ?? '' ),
+				];
+			}
+		}
+
+		$item_errors   = [];
+		$seen_targets  = [];
+		$old_items     = [];
+		$new_items     = [];
+		$unchanged_ids = [];
+		$preview       = [];
+
+		foreach ( $raw_items as $idx => $item ) {
+			if ( ! is_array( $item ) ) {
+				$item_errors[] = [
+					'index'     => $idx,
+					'widget_id' => '',
+					'code'      => 'mcp_invalid_batch_item',
+					'message'   => 'Each batch item must be an object.',
+				];
+				continue;
+			}
+
+			$widget_id = isset( $item['widget_id'] ) && is_string( $item['widget_id'] ) ? sanitize_text_field( trim( $item['widget_id'] ) ) : '';
+			if ( '' === $widget_id ) {
+				$item_errors[] = [
+					'index'     => $idx,
+					'widget_id' => '',
+					'code'      => 'mcp_missing_widget_id',
+					'message'   => 'widget_id is required.',
+				];
+				continue;
+			}
+
+			$has_text = array_key_exists( 'text', $item ) && is_string( $item['text'] );
+			$has_tag  = array_key_exists( 'tag', $item ) && is_string( $item['tag'] ) && '' !== trim( $item['tag'] );
+
+			if ( ! $has_text && ! $has_tag ) {
+				$item_errors[] = [
+					'index'     => $idx,
+					'widget_id' => $widget_id,
+					'code'      => 'mcp_no_updates_provided',
+					'message'   => 'Provide at least one of text or tag to update.',
+				];
+				continue;
+			}
+
+			$has_field       = array_key_exists( 'field', $item );
+			$requested_field = $has_field && is_string( $item['field'] ) ? trim( $item['field'] ) : '';
+			$current         = $this->logger->read_elementor_widget_state( $post->ID, $widget_id, $requested_field );
+
+			if ( null === $current && '' !== $requested_field ) {
+				$base = $this->logger->read_elementor_widget_state( $post->ID, $widget_id, '' );
+				if ( null !== $base ) {
+					$wtype          = (string) $base['widget_type'];
+					$is_valid_field = Elementor_DOM_Helper::is_valid_widget_field( $wtype, $requested_field );
+					$item_errors[]  = [
+						'index'     => $idx,
+						'widget_id' => $widget_id,
+						'code'      => $is_valid_field ? 'mcp_repeater_index_out_of_bounds' : 'mcp_invalid_widget_field',
+						'message'   => $is_valid_field
+							? sprintf( 'Repeater field "%s" index is out of bounds or missing on widget "%s".', $requested_field, $widget_id )
+							: sprintf( 'Invalid field "%s" for %s widget.', $requested_field, $wtype ),
+					];
+					continue;
+				}
+			}
+
+			if ( null === $current ) {
+				$item_errors[] = [
+					'index'     => $idx,
+					'widget_id' => $widget_id,
+					'code'      => 'mcp_widget_not_found_or_unsupported',
+					'message'   => sprintf( 'Editable widget "%s" was not found in _elementor_data (or JSON is invalid).', $widget_id ),
+				];
+				continue;
+			}
+
+			$widget_type    = (string) $current['widget_type'];
+			$schema         = Elementor_DOM_Helper::get_widget_schema( $widget_type );
+			$allowed_fields = null !== $schema && is_array( $schema['fields'] ) ? array_keys( $schema['fields'] ) : [];
+
+			if ( $has_field && '' !== $requested_field && ! Elementor_DOM_Helper::is_valid_widget_field( $widget_type, $requested_field ) ) {
+				$item_errors[] = [
+					'index'     => $idx,
+					'widget_id' => $widget_id,
+					'code'      => 'mcp_invalid_widget_field',
+					'message'   => sprintf( 'Invalid field for %s widget. Allowed fields: %s.', $widget_type, implode( ', ', $allowed_fields ) ),
+				];
+				continue;
+			}
+
+			if ( null !== $schema && ! empty( $schema['require_field_on_text_update'] ) && $has_text && '' === $requested_field ) {
+				$rep_keys      = ! empty( $schema['repeaters'] ) && is_array( $schema['repeaters'] ) ? array_keys( $schema['repeaters'] ) : [];
+				$hints         = array_merge( $allowed_fields, array_map( static fn( string $rk ): string => $rk . '[i].sub_field', $rep_keys ) );
+				$item_errors[] = [
+					'index'     => $idx,
+					'widget_id' => $widget_id,
+					'code'      => 'mcp_missing_widget_field',
+					'message'   => sprintf( 'For %s widgets, specify "field" (%s) when updating text.', $widget_type, implode( ', ', $hints ) ),
+				];
+				continue;
+			}
+
+			if ( $has_text && ! empty( $current['is_caption_locked'] ) ) {
+				$item_errors[] = [
+					'index'     => $idx,
+					'widget_id' => $widget_id,
+					'code'      => 'mcp_image_caption_locked',
+					'message'   => 'Image widget caption is bound to the Media Library (caption_source=attachment). Edit it via update_media_alt or the Media Library.',
+				];
+				continue;
+			}
+
+			if ( $has_text && ! empty( $current['is_dynamic_text'] ) ) {
+				$item_errors[] = [
+					'index'     => $idx,
+					'widget_id' => $widget_id,
+					'code'      => 'mcp_dynamic_field_locked',
+					'message'   => 'Target field uses an Elementor Dynamic Tag and cannot be overwritten with a static value.',
+				];
+				continue;
+			}
+
+			$field      = (string) $current['field'];
+			$target_key = $widget_id . ':' . $field;
+			if ( isset( $seen_targets[ $target_key ] ) ) {
+				$item_errors[] = [
+					'index'     => $idx,
+					'widget_id' => $widget_id,
+					'code'      => 'mcp_duplicate_batch_target',
+					'message'   => sprintf( 'Duplicate update target "%s" in batch.', $target_key ),
+				];
+				continue;
+			}
+			$seen_targets[ $target_key ] = true;
+
+			$old_entry = [
+				'widget_id'   => $widget_id,
+				'widget_type' => $widget_type,
+				'field'       => $field,
+			];
+			$new_entry = [
+				'widget_id'   => $widget_id,
+				'widget_type' => $widget_type,
+				'field'       => $field,
+			];
+			$changed   = false;
+
+			if ( $has_text ) {
+				$clean_text = $this->sanitize_widget_text( $widget_type, $field, (string) $item['text'] );
+				$old_text   = (string) ( $current['text'] ?? '' );
+				if ( $clean_text !== $old_text ) {
+					$old_entry['text'] = $old_text;
+					$new_entry['text'] = $clean_text;
+					$changed           = true;
+				}
+			}
+
+			if ( $has_tag ) {
+				$tag_key = null !== $schema ? (string) ( $schema['tag_key'] ?? '' ) : '';
+				if ( '' === $tag_key ) {
+					$item_errors[] = [
+						'index'     => $idx,
+						'widget_id' => $widget_id,
+						'code'      => 'mcp_tag_not_supported',
+						'message'   => sprintf( 'Widget type "%s" does not support HTML heading tag changes.', $widget_type ),
+					];
+					continue;
+				}
+
+				$clean_tag = sanitize_key( trim( (string) $item['tag'] ) );
+				if ( ! in_array( $clean_tag, self::ALLOWED_TAGS, true ) ) {
+					$item_errors[] = [
+						'index'     => $idx,
+						'widget_id' => $widget_id,
+						'code'      => 'mcp_invalid_tag',
+						'message'   => 'Allowed tags are h1, h2, h3, h4, h5, h6, div, span, p.',
+					];
+					continue;
+				}
+
+				$default_tag = null !== $schema ? (string) ( $schema['default_tag'] ?? 'h2' ) : 'h2';
+				$old_tag     = (string) ( $current['tag'] ?? $default_tag );
+				if ( $clean_tag !== $old_tag ) {
+					$old_entry['tag'] = $old_tag;
+					$new_entry['tag'] = $clean_tag;
+					$changed          = true;
+				}
+			}
+
+			if ( ! $changed ) {
+				$unchanged_ids[] = $widget_id;
+				continue;
+			}
+
+			$old_items[] = $old_entry;
+			$new_items[] = $new_entry;
+			$preview[]   = [
+				'widget_id'   => $widget_id,
+				'widget_type' => $widget_type,
+				'field'       => $field,
+				'old_value'   => $old_entry,
+				'new_value'   => $new_entry,
+			];
+		}
+
+		if ( ! empty( $item_errors ) ) {
+			return new WP_Error(
+				'mcp_batch_validation_failed',
+				sprintf( '%d item(s) failed pre-flight validation; zero changes were written.', count( $item_errors ) ),
+				[ 'item_errors' => $item_errors ]
+			);
+		}
+
+		if ( empty( $new_items ) ) {
+			return [
+				'post_id'              => $post->ID,
+				'status'               => 'unchanged',
+				'unchanged_count'      => count( $unchanged_ids ),
+				'unchanged_widget_ids' => $unchanged_ids,
+			];
+		}
+
+		if ( $dry_run ) {
+			return [
+				'post_id'              => $post->ID,
+				'status'               => 'dry_run',
+				'would_update_count'   => count( $new_items ),
+				'unchanged_count'      => count( $unchanged_ids ),
+				'unchanged_widget_ids' => $unchanged_ids,
+				'preview'              => $preview,
+			];
+		}
+
+		$old_json = (string) wp_json_encode( [ 'items' => $old_items ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+		$new_json = (string) wp_json_encode( [ 'items' => $new_items ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+		$meta     = [ 'risk_level' => Guard::RISK_MEDIUM ];
+		if ( '' !== $idempotency_key ) {
+			$meta['idempotency_key'] = $idempotency_key;
+		}
+
+		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM, $post_id ) ) {
+			$log_id = $this->logger->record(
+				'edit_elementor_text',
+				$post->ID,
+				'elementor:widget_batch',
+				$old_json,
+				$new_json,
+				Audit_Logger::STATUS_PENDING,
+				$meta
+			);
+
+			return [
+				'post_id'         => $post->ID,
+				'status'          => 'staged_for_approval',
+				'log_id'          => $log_id,
+				'staged_count'    => count( $new_items ),
+				'unchanged_count' => count( $unchanged_ids ),
+				'old_value'       => [ 'items' => $old_items ],
+				'new_value'       => [ 'items' => $new_items ],
+			];
+		}
+
+		$exec = Atomic_Lock::with_post_lock(
+			$post->ID,
+			fn() => $this->logger->execute_live_mutation(
+				'edit_elementor_text',
+				$post->ID,
+				'elementor:widget_batch',
+				$old_json,
+				$new_json,
+				$meta
+			)
+		);
+
+		if ( is_wp_error( $exec ) ) {
+			return $exec;
+		}
+
+		return [
+			'post_id'         => $post->ID,
+			'status'          => 'applied',
+			'log_id'          => $exec['log_id'],
+			'updated_count'   => count( $new_items ),
+			'unchanged_count' => count( $unchanged_ids ),
+			'old_value'       => [ 'items' => $old_items ],
+			'new_value'       => [ 'items' => $new_items ],
+			'verification'    => $exec['verification'],
 		];
 	}
 
@@ -347,7 +750,8 @@ class Tool_Elementor_Text {
 		}
 
 		$widget_type = (string) $current['widget_type'];
-		if ( ! in_array( $widget_type, self::LINK_WIDGET_TYPES, true ) ) {
+		$schema      = Elementor_DOM_Helper::get_widget_schema( $widget_type );
+		if ( null === $schema || empty( $schema['supports_link'] ) ) {
 			return new WP_Error(
 				'mcp_link_not_supported',
 				sprintf( 'Widget type "%s" does not support update_link.', $widget_type )
@@ -393,7 +797,7 @@ class Tool_Elementor_Text {
 		$old_json = (string) wp_json_encode( $old_payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 		$new_json = (string) wp_json_encode( $new_payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 
-		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM ) ) {
+		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM, $post_id ) ) {
 			$log_id = $this->logger->record(
 				'edit_elementor_text',
 				$post->ID,
@@ -415,13 +819,16 @@ class Tool_Elementor_Text {
 			];
 		}
 
-		$exec = $this->logger->execute_live_mutation(
-			'edit_elementor_text',
+		$exec = Atomic_Lock::with_post_lock(
 			$post->ID,
-			'elementor:link',
-			$old_json,
-			$new_json,
-			[ 'risk_level' => Guard::RISK_MEDIUM ]
+			fn() => $this->logger->execute_live_mutation(
+				'edit_elementor_text',
+				$post->ID,
+				'elementor:link',
+				$old_json,
+				$new_json,
+				[ 'risk_level' => Guard::RISK_MEDIUM ]
+			)
 		);
 		if ( is_wp_error( $exec ) ) {
 			return $exec;
@@ -579,7 +986,7 @@ class Tool_Elementor_Text {
 		$old_json = (string) wp_json_encode( $old_payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 		$new_json = (string) wp_json_encode( $new_payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 
-		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM ) ) {
+		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM, $post_id ) ) {
 			$log_id = $this->logger->record(
 				'edit_elementor_text',
 				$post->ID,
@@ -601,13 +1008,16 @@ class Tool_Elementor_Text {
 			];
 		}
 
-		$exec = $this->logger->execute_live_mutation(
-			'edit_elementor_text',
+		$exec = Atomic_Lock::with_post_lock(
 			$post->ID,
-			'elementor:atomic',
-			$old_json,
-			$new_json,
-			[ 'risk_level' => Guard::RISK_MEDIUM ]
+			fn() => $this->logger->execute_live_mutation(
+				'edit_elementor_text',
+				$post->ID,
+				'elementor:atomic',
+				$old_json,
+				$new_json,
+				[ 'risk_level' => Guard::RISK_MEDIUM ]
+			)
 		);
 		if ( is_wp_error( $exec ) ) {
 			return $exec;
@@ -680,7 +1090,7 @@ class Tool_Elementor_Text {
 		$old_json = (string) wp_json_encode( [ 'items' => $old_items ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 		$new_json = (string) wp_json_encode( [ 'items' => $inspect['pending_sync'] ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 
-		if ( $this->guard->should_stage_changes( Guard::RISK_LOW ) ) {
+		if ( $this->guard->should_stage_changes( Guard::RISK_LOW, $post_id ) ) {
 			$log_id = $this->logger->record(
 				'edit_elementor_text',
 				$post->ID,
@@ -696,13 +1106,16 @@ class Tool_Elementor_Text {
 			return $inspect;
 		}
 
-		$exec = $this->logger->execute_live_mutation(
-			'edit_elementor_text',
+		$exec = Atomic_Lock::with_post_lock(
 			$post->ID,
-			'elementor:alt_sync',
-			$old_json,
-			$new_json,
-			[ 'risk_level' => Guard::RISK_LOW ]
+			fn() => $this->logger->execute_live_mutation(
+				'edit_elementor_text',
+				$post->ID,
+				'elementor:alt_sync',
+				$old_json,
+				$new_json,
+				[ 'risk_level' => Guard::RISK_LOW ]
+			)
 		);
 		if ( is_wp_error( $exec ) ) {
 			return $exec;
@@ -774,72 +1187,85 @@ class Tool_Elementor_Text {
 	}
 
 	private function extract_classic_widget_entry( string $widget_id, string $widget_type, array $settings ): ?array {
+		$schema = Elementor_DOM_Helper::get_widget_schema( $widget_type );
+		if ( null === $schema ) {
+			return null;
+		}
+
 		$dynamic = isset( $settings['__dynamic__'] ) && is_array( $settings['__dynamic__'] ) ? $settings['__dynamic__'] : [];
 		$link    = isset( $settings['link'] ) && is_array( $settings['link'] ) ? $settings['link'] : [];
 
-		$text_key = '';
-		$fields   = null;
+		$fields         = [];
+		$is_dyn_text    = false;
+		$dynamic_fields = [];
 
-		switch ( $widget_type ) {
-			case 'heading':
-				if ( isset( $settings['title']['$$type'] ) ) {
-					return null; // Atomic-style typed value -> handle as read-only
+		foreach ( array_keys( (array) ( $schema['fields'] ?? [] ) ) as $field_key ) {
+			if ( isset( $settings[ $field_key ] ) && is_array( $settings[ $field_key ] ) && isset( $settings[ $field_key ]['$$type'] ) ) {
+				return null; // Atomic-style typed value -> fallback to atomic/read-only handler
+			}
+			$fields[ $field_key ] = isset( $settings[ $field_key ] ) && is_scalar( $settings[ $field_key ] )
+				? (string) $settings[ $field_key ]
+				: '';
+			if ( ! empty( $dynamic[ $field_key ] ) ) {
+				$is_dyn_text      = true;
+				$dynamic_fields[] = $field_key;
+			}
+		}
+
+		$repeaters = isset( $schema['repeaters'] ) && is_array( $schema['repeaters'] ) ? $schema['repeaters'] : [];
+		foreach ( $repeaters as $rkey => $sub_map ) {
+			if ( ! isset( $settings[ $rkey ] ) || ! is_array( $settings[ $rkey ] ) || ! is_array( $sub_map ) ) {
+				continue;
+			}
+			$parent_dyn = ! empty( $dynamic[ $rkey ] );
+			foreach ( $settings[ $rkey ] as $idx => $item ) {
+				if ( ! is_array( $item ) ) {
+					continue;
 				}
-				$text_key = 'title';
-				$fields   = [
-					'title'       => (string) ( $settings['title'] ?? '' ),
-					'header_size' => ! empty( $settings['header_size'] ) ? (string) $settings['header_size'] : 'h2',
-				];
-				break;
-
-			case 'text-editor':
-				if ( isset( $settings['editor']['$$type'] ) ) {
-					return null;
+				$item_dyn = isset( $item['__dynamic__'] ) && is_array( $item['__dynamic__'] ) ? $item['__dynamic__'] : [];
+				foreach ( array_keys( $sub_map ) as $sub_field ) {
+					if ( isset( $item[ $sub_field ] ) && is_array( $item[ $sub_field ] ) && isset( $item[ $sub_field ]['$$type'] ) ) {
+						continue;
+					}
+					$path            = "{$rkey}[{$idx}].{$sub_field}";
+					$fields[ $path ] = isset( $item[ $sub_field ] ) && is_scalar( $item[ $sub_field ] ) ? (string) $item[ $sub_field ] : '';
+					if ( $parent_dyn || ! empty( $item_dyn[ $sub_field ] ) ) {
+						$is_dyn_text      = true;
+						$dynamic_fields[] = $path;
+					}
 				}
-				$text_key = 'editor';
-				$fields   = [
-					'editor' => (string) ( $settings['editor'] ?? '' ),
-				];
-				break;
+			}
+		}
 
-			case 'button':
-				if ( isset( $settings['text']['$$type'] ) ) {
-					return null;
-				}
-				$text_key = 'text';
-				$fields   = [
-					'text' => (string) ( $settings['text'] ?? '' ),
-				];
-				break;
-
-			case 'icon-box':
-			case 'image-box':
-				$text_key = 'title_text';
-				$fields   = [
-					'title_text'       => (string) ( $settings['title_text'] ?? '' ),
-					'description_text' => (string) ( $settings['description_text'] ?? '' ),
-					'title_size'       => ! empty( $settings['title_size'] ) ? (string) $settings['title_size'] : 'h3',
-				];
-				break;
-
-			default:
+		$tag_key = (string) ( $schema['tag_key'] ?? '' );
+		if ( '' !== $tag_key ) {
+			if ( isset( $settings[ $tag_key ] ) && is_array( $settings[ $tag_key ] ) && isset( $settings[ $tag_key ]['$$type'] ) ) {
 				return null;
+			}
+			$fields[ $tag_key ] = isset( $settings[ $tag_key ] ) && is_string( $settings[ $tag_key ] ) && '' !== trim( $settings[ $tag_key ] )
+				? $settings[ $tag_key ]
+				: (string) ( $schema['default_tag'] ?? '' );
 		}
 
-		$is_dyn_text = ! empty( $dynamic[ $text_key ] );
-		if ( in_array( $widget_type, [ 'icon-box', 'image-box' ], true ) && ! empty( $dynamic['description_text'] ) ) {
-			$is_dyn_text = true;
-		}
+		$is_caption_locked = ( 'image' === $widget_type && Elementor_DOM_Helper::is_image_caption_locked( $settings ) );
 
-		return [
+		$entry = [
 			'widget_id'       => $widget_id,
 			'widget_type'     => $widget_type,
-			'editable'        => true,
+			'editable'        => ! $is_caption_locked,
 			'fields'          => $fields,
 			'link_url'        => (string) ( $link['url'] ?? '' ),
 			'is_dynamic_text' => $is_dyn_text,
 			'is_dynamic_link' => ! empty( $dynamic['link'] ),
 		];
+		if ( ! empty( $dynamic_fields ) ) {
+			$entry['dynamic_fields'] = $dynamic_fields;
+		}
+		if ( $is_caption_locked ) {
+			$entry['lock_reason'] = 'caption_source=attachment (edit via update_media_alt or Media Library)';
+		}
+
+		return $entry;
 	}
 
 	private function extract_atomic_or_theme_entry( string $widget_id, string $widget_type, array $settings ): ?array {
@@ -940,11 +1366,13 @@ class Tool_Elementor_Text {
 	}
 
 	private function sanitize_widget_text( string $widget_type, string $field, string $raw_text ): string {
-		if ( 'button' === $widget_type ) {
+		$sanitizer = Elementor_DOM_Helper::get_field_sanitizer( $widget_type, $field );
+
+		if ( 'text' === $sanitizer ) {
 			return sanitize_text_field( $raw_text );
 		}
 
-		if ( 'heading' === $widget_type || 'title_text' === $field ) {
+		if ( 'textarea' === $sanitizer ) {
 			return sanitize_textarea_field( $raw_text );
 		}
 
@@ -955,16 +1383,29 @@ class Tool_Elementor_Text {
 	 * @return string|WP_Error
 	 */
 	private function sanitize_link_url( string $raw_url ) {
-		if ( 0 === stripos( $raw_url, 'javascript:' ) || 0 === stripos( $raw_url, 'data:' ) ) {
-			return new WP_Error( 'mcp_unsafe_url', 'Unsafe URL protocol (javascript:/data:) is forbidden.' );
+		$trimmed = trim( $raw_url );
+		if ( '' === $trimmed ) {
+			return new WP_Error( 'mcp_invalid_url', 'URL cannot be empty.' );
 		}
 
-		if ( 0 === strpos( $raw_url, '/' ) && 0 !== strpos( $raw_url, '//' ) ) {
-			$clean_rel = esc_url_raw( $raw_url );
+		if ( 1 === preg_match( '/[\x00-\x1F\x7F]/', $trimmed ) ) {
+			return new WP_Error( 'mcp_unsafe_url', 'Control characters in URL are forbidden.' );
+		}
+
+		if ( 0 === strpos( $trimmed, '/\\' ) || 0 === strpos( $trimmed, '\\' ) ) {
+			return new WP_Error( 'mcp_unsafe_url', 'Backslash-prefixed URL path is forbidden.' );
+		}
+
+		if ( 0 === stripos( $trimmed, 'javascript:' ) || 0 === stripos( $trimmed, 'data:' ) || 0 === stripos( $trimmed, 'vbscript:' ) ) {
+			return new WP_Error( 'mcp_unsafe_url', 'Unsafe URL protocol (javascript:/data:/vbscript:) is forbidden.' );
+		}
+
+		if ( 0 === strpos( $trimmed, '/' ) && 0 !== strpos( $trimmed, '//' ) ) {
+			$clean_rel = esc_url_raw( $trimmed );
 			return '' !== $clean_rel ? $clean_rel : new WP_Error( 'mcp_invalid_url', 'Invalid relative URL path.' );
 		}
 
-		$clean  = esc_url_raw( $raw_url );
+		$clean  = esc_url_raw( $trimmed );
 		$scheme = '' !== $clean ? strtolower( (string) wp_parse_url( $clean, PHP_URL_SCHEME ) ) : '';
 		if ( '' === $clean || ! in_array( $scheme, [ 'http', 'https' ], true ) ) {
 			return new WP_Error( 'mcp_invalid_url', 'URL must be a valid http/https URL or a relative path starting with "/".' );

@@ -34,6 +34,9 @@ class Bulk_Job_Runner {
 	public const JOB_BULK_REDIRECTS      = 'bulk_redirects';
 	public const JOB_BULK_INTERNAL_LINKS = 'bulk_internal_links';
 	public const JOB_BULK_WOO_PRODUCTS   = 'bulk_woo_products';
+	public const JOB_BULK_DB_CLEANUP     = 'bulk_db_cleanup';
+	public const JOB_BULK_BROKEN_LINKS   = 'bulk_broken_links';
+	public const JOB_BULK_MEDIA_RESIZE   = 'bulk_media_resize';
 
 	public const ALLOWED_JOB_TYPES = [
 		self::JOB_BULK_META,
@@ -42,6 +45,9 @@ class Bulk_Job_Runner {
 		self::JOB_BULK_REDIRECTS,
 		self::JOB_BULK_INTERNAL_LINKS,
 		self::JOB_BULK_WOO_PRODUCTS,
+		self::JOB_BULK_DB_CLEANUP,
+		self::JOB_BULK_BROKEN_LINKS,
+		self::JOB_BULK_MEDIA_RESIZE,
 	];
 
 	public const STATUS_QUEUED    = 'queued';
@@ -58,6 +64,9 @@ class Bulk_Job_Runner {
 		self::JOB_BULK_REDIRECTS      => 'technical_admin',
 		self::JOB_BULK_INTERNAL_LINKS => 'content_write',
 		self::JOB_BULK_WOO_PRODUCTS => 'content_write',
+		self::JOB_BULK_DB_CLEANUP   => 'technical_admin',
+		self::JOB_BULK_BROKEN_LINKS => 'read_only',
+		self::JOB_BULK_MEDIA_RESIZE => 'technical_admin',
 	];
 
 	private Guard $guard;
@@ -130,7 +139,7 @@ class Bulk_Job_Runner {
 				return $scope_check;
 			}
 
-			if ( ! $this->guard->is_write_allowed() ) {
+			if ( self::JOB_BULK_BROKEN_LINKS !== $job_type && ! $this->guard->is_write_allowed() ) {
 				return new WP_Error(
 					'mcp_read_only_mode',
 					'Server is in read_only mode. Pass dry_run=true to simulate bulk operations without modifying data.'
@@ -147,6 +156,15 @@ class Bulk_Job_Runner {
 			return new WP_Error(
 				'mcp_bulk_limit_exceeded',
 				sprintf( 'Maximum %d items allowed per bulk job.', self::MAX_ITEMS_PER_JOB )
+			);
+		}
+
+		$policy_eval = $this->guard->evaluate_policy( 'bulk_batch', 0, [ 'batch_size' => count( $clean_items ) ] );
+		if ( ! $policy_eval['allowed'] ) {
+			return new WP_Error(
+				$policy_eval['rule_code'],
+				$policy_eval['reason'],
+				[ 'status' => 403 ]
 			);
 		}
 
@@ -269,7 +287,7 @@ class Bulk_Job_Runner {
 			return $scope_check;
 		}
 
-		if ( ! $this->guard->is_write_allowed() ) {
+		if ( self::JOB_BULK_BROKEN_LINKS !== (string) $job['job_type'] && ! $this->guard->is_write_allowed() ) {
 			return new WP_Error( 'mcp_read_only_mode', 'Server is in read_only mode. Bulk execution is blocked.' );
 		}
 
@@ -558,6 +576,15 @@ class Bulk_Job_Runner {
 				case self::JOB_BULK_WOO_PRODUCTS:
 					return $this->exec_bulk_woo_product_item( $item, $batch_id, $dry_run, $item_idem_key );
 
+				case self::JOB_BULK_DB_CLEANUP:
+					return $this->exec_bulk_db_cleanup_item( $item, $dry_run );
+
+				case self::JOB_BULK_BROKEN_LINKS:
+					return $this->exec_bulk_broken_links_item( $item );
+
+				case self::JOB_BULK_MEDIA_RESIZE:
+					return $this->exec_bulk_media_resize_item( $item, $dry_run );
+
 				default:
 					return [ 'outcome' => 'error', 'code' => 'mcp_invalid_job_type', 'message' => 'Unknown job type.' ];
 			}
@@ -614,7 +641,7 @@ class Bulk_Job_Runner {
 			return [ 'outcome' => 'skipped', 'post_id' => $post->ID, 'reason' => 'unchanged' ];
 		}
 
-		$is_staging = $this->guard->should_stage_changes( Guard::RISK_LOW );
+		$is_staging = $this->guard->should_stage_changes( Guard::RISK_LOW, $post->ID );
 		$changes    = [];
 		$log_ids    = [];
 
@@ -708,7 +735,7 @@ class Bulk_Job_Runner {
 			return [ 'outcome' => 'skipped', 'attachment_id' => $post->ID, 'reason' => 'unchanged' ];
 		}
 
-		$is_staging = $this->guard->should_stage_changes( Guard::RISK_LOW );
+		$is_staging = $this->guard->should_stage_changes( Guard::RISK_LOW, $post->ID );
 		if ( $dry_run ) {
 			return [
 				'outcome'       => $is_staging ? 'would_stage' : 'would_apply',
@@ -770,7 +797,7 @@ class Bulk_Job_Runner {
 			return [ 'outcome' => 'error', 'post_id' => $post->ID, 'code' => 'mcp_post_locked', 'message' => 'Post is locked by another editor.' ];
 		}
 
-		$is_staging = $this->guard->should_stage_changes( Guard::RISK_LOW );
+		$is_staging = $this->guard->should_stage_changes( Guard::RISK_LOW, $post->ID );
 		$el_mode    = (string) get_post_meta( $post->ID, '_elementor_edit_mode', true );
 		$el_data    = (string) get_post_meta( $post->ID, '_elementor_data', true );
 
@@ -1062,7 +1089,7 @@ class Bulk_Job_Runner {
 			}
 		}
 
-		$is_staging = $this->guard->should_stage_changes( Guard::RISK_MEDIUM );
+		$is_staging = $this->guard->should_stage_changes( Guard::RISK_MEDIUM, $post->ID );
 		if ( $dry_run ) {
 			$this->dry_run_link_counts[ $post->ID ] = $batch_extra + 1;
 			return [
@@ -1325,7 +1352,7 @@ class Bulk_Job_Runner {
 			$would_stage = false;
 			$changes     = [];
 			foreach ( $ops as $op ) {
-				$stg = $this->guard->should_stage_changes( $op['risk'] );
+				$stg = $this->guard->should_stage_changes( $op['risk'], $post->ID );
 				if ( $stg ) {
 					$would_stage = true;
 				}
@@ -1344,7 +1371,7 @@ class Bulk_Job_Runner {
 		$last_idx   = count( $ops ) - 1;
 
 		foreach ( $ops as $idx => $op ) {
-			$is_staging    = $this->guard->should_stage_changes( $op['risk'] );
+			$is_staging    = $this->guard->should_stage_changes( $op['risk'], $post->ID );
 			$snapshot_hash = $this->logger->compute_live_snapshot_hash( $post->ID, $op['field_key'], $op['new'] );
 			$idem_for_row  = ( '' !== $item_idem_key && $idx === $last_idx ) ? $item_idem_key : '';
 
@@ -1551,5 +1578,319 @@ class Bulk_Job_Runner {
 		);
 
 		return false === $deleted ? 0 : (int) $deleted;
+	}
+
+	/**
+	 * Irreversible bounded DB cleanup step (expired_transients, wc_expired_sessions, post_revisions, orphaned_postmeta).
+	 *
+	 * @param array<string, mixed> $item
+	 * @return array<string, mixed>
+	 */
+	private function exec_bulk_db_cleanup_item( array $item, bool $dry_run ): array {
+		global $wpdb;
+
+		$target      = isset( $item['target'] ) && is_string( $item['target'] ) ? sanitize_key( $item['target'] ) : '';
+		$batch_limit = max( 1, min( 500, (int) ( $item['batch_limit'] ?? 100 ) ) );
+		$allowed     = [ 'expired_transients', 'wc_expired_sessions', 'post_revisions', 'orphaned_postmeta' ];
+		if ( ! in_array( $target, $allowed, true ) ) {
+			return [
+				'outcome'    => 'error',
+				'code'       => 'mcp_invalid_cleanup_target',
+				'message'    => 'Invalid cleanup target. Use expired_transients, wc_expired_sessions, post_revisions, or orphaned_postmeta.',
+				'reversible' => false,
+			];
+		}
+
+		$now     = time();
+		$matched = 0;
+		$deleted = 0;
+
+		if ( 'expired_transients' === $target ) {
+			$like = $wpdb->esc_like( '_transient_timeout_' ) . '%';
+			if ( $dry_run ) {
+				$matched = (int) $wpdb->get_var(
+					$wpdb->prepare(
+						"SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) > 0 AND CAST(option_value AS UNSIGNED) < %d",
+						$like,
+						$now
+					)
+				);
+			} else {
+				$deleted = (int) $wpdb->query(
+					$wpdb->prepare(
+						"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) > 0 AND CAST(option_value AS UNSIGNED) < %d LIMIT %d",
+						$like,
+						$now,
+						$batch_limit
+					)
+				);
+			}
+		} elseif ( 'wc_expired_sessions' === $target ) {
+			$sess_table = $wpdb->prefix . 'woocommerce_sessions';
+			$exists     = (string) $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $sess_table ) ) === $sess_table;
+			if ( $exists ) {
+				if ( $dry_run ) {
+					$matched = (int) $wpdb->get_var(
+						$wpdb->prepare( "SELECT COUNT(*) FROM {$sess_table} WHERE session_expiry < %d", $now )
+					);
+				} else {
+					$deleted = (int) $wpdb->query(
+						$wpdb->prepare( "DELETE FROM {$sess_table} WHERE session_expiry < %d LIMIT %d", $now, $batch_limit )
+					);
+				}
+			}
+		} elseif ( 'post_revisions' === $target ) {
+			if ( $dry_run ) {
+				$matched = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = 'revision'" );
+			} else {
+				$deleted = (int) $wpdb->query(
+					$wpdb->prepare( "DELETE FROM {$wpdb->posts} WHERE post_type = 'revision' LIMIT %d", $batch_limit )
+				);
+			}
+		} elseif ( 'orphaned_postmeta' === $target ) {
+			if ( $dry_run ) {
+				$matched = (int) $wpdb->get_var(
+					"SELECT COUNT(*) FROM {$wpdb->postmeta} pm LEFT JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.ID IS NULL"
+				);
+			} else {
+				$deleted = (int) $wpdb->query(
+					$wpdb->prepare(
+						"DELETE pm FROM {$wpdb->postmeta} pm LEFT JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.ID IS NULL LIMIT %d",
+						$batch_limit
+					)
+				);
+			}
+		}
+
+		if ( ! $dry_run ) {
+			$this->logger->record(
+				'manage_bulk_operations',
+				0,
+				'db_cleanup:' . $target,
+				'',
+				(string) wp_json_encode( [ 'target' => $target, 'deleted_count' => $deleted, 'reversible' => false ] ),
+				Audit_Logger::STATUS_APPLIED
+			);
+		}
+
+		return [
+			'outcome'       => $dry_run ? 'dry_run' : 'applied',
+			'target'        => $target,
+			'batch_limit'   => $batch_limit,
+			'matched_count' => $dry_run ? $matched : $deleted,
+			'deleted_count' => $deleted,
+			'reversible'    => false,
+		];
+	}
+
+	/**
+	 * Resumable read-only broken link scan using Safe_HTTP_Probe.
+	 *
+	 * @param array<string, mixed> $item
+	 * @return array<string, mixed>
+	 */
+	private function exec_bulk_broken_links_item( array $item ): array {
+		$post_id  = (int) ( $item['post_id'] ?? 0 );
+		$max_urls = max( 1, min( 10, (int) ( $item['max_urls'] ?? 5 ) ) );
+		$post     = $this->guard->validate_post_access( $post_id, false );
+		if ( is_wp_error( $post ) ) {
+			return [
+				'outcome' => 'error',
+				'post_id' => $post_id,
+				'code'    => $post->get_error_code(),
+				'message' => $post->get_error_message(),
+			];
+		}
+
+		$urls = [];
+		$html = (string) ( $post->post_content ?? '' );
+		if ( preg_match_all( '/href=["\'](https?:\/\/[^"\']+)["\']/i', $html, $m ) ) {
+			foreach ( $m[1] as $u ) {
+				$urls[ $u ] = true;
+			}
+		}
+		$el_raw = (string) get_post_meta( $post_id, '_elementor_data', true );
+		if ( '' !== $el_raw && preg_match_all( '/"(?:url|href)":"(https?:\\\\\/\\\\\/[^"]+)"/i', $el_raw, $em ) ) {
+			foreach ( $em[1] as $u ) {
+				$urls[ str_replace( '\\/', '/', $u ) ] = true;
+			}
+		}
+
+		$target_urls      = array_slice( array_keys( $urls ), 0, $max_urls );
+		$definite_broken  = [];
+		$waf_challenged   = [];
+		$transient_errors = [];
+		$ok_count         = 0;
+
+		foreach ( $target_urls as $u ) {
+			$probe = Safe_HTTP_Probe::probe( $u, [ 'timeout' => 4, 'follow_redirects' => 2 ] );
+			$code  = (int) ( $probe['http_status'] ?? 0 );
+			$state = (string) ( $probe['state'] ?? '' );
+
+			if ( in_array( $code, [ 404, 410 ], true ) ) {
+				$definite_broken[] = [ 'url' => $u, 'http_status' => $code ];
+			} elseif ( Safe_HTTP_Probe::STATE_WAF_CHALLENGED === $state ) {
+				$waf_challenged[] = [ 'url' => $u, 'http_status' => $code, 'waf_signature' => $probe['waf_signature'] ?? '' ];
+			} elseif ( $code >= 500 || in_array( $state, [ Safe_HTTP_Probe::STATE_NETWORK_ERROR, Safe_HTTP_Probe::STATE_LOOPBACK_BLOCKED ], true ) ) {
+				$transient_errors[] = [ 'url' => $u, 'http_status' => $code, 'state' => $state ];
+			} elseif ( ! empty( $probe['ok'] ) ) {
+				$ok_count++;
+			}
+		}
+
+		return [
+			'outcome'          => 'applied',
+			'post_id'          => $post_id,
+			'urls_checked'     => count( $target_urls ),
+			'ok_count'         => $ok_count,
+			'definite_broken'  => $definite_broken,
+			'waf_challenged'   => $waf_challenged,
+			'transient_errors' => $transient_errors,
+		];
+	}
+
+	/**
+	 * Targeted oversized image resize job with optional .mcp-orig.{ext} backup.
+	 *
+	 * @param array<string, mixed> $item
+	 * @return array<string, mixed>
+	 */
+	private function exec_bulk_media_resize_item( array $item, bool $dry_run ): array {
+		$attachment_id     = (int) ( $item['attachment_id'] ?? 0 );
+		$max_width         = max( 800, min( 2560, (int) ( $item['max_width'] ?? 1920 ) ) );
+		$quality           = max( 60, min( 92, (int) ( $item['quality'] ?? 82 ) ) );
+		$preserve_original = ! array_key_exists( 'preserve_original', $item ) || ! empty( $item['preserve_original'] );
+
+		if ( $attachment_id <= 0 || ! function_exists( 'wp_attachment_is_image' ) || ! wp_attachment_is_image( $attachment_id ) ) {
+			return [
+				'outcome'       => 'error',
+				'attachment_id' => $attachment_id,
+				'code'          => 'mcp_invalid_image_attachment',
+				'message'       => 'Valid image attachment_id is required.',
+			];
+		}
+
+		$file_path = function_exists( 'get_attached_file' ) ? (string) get_attached_file( $attachment_id ) : '';
+		if ( '' === $file_path || ! file_exists( $file_path ) ) {
+			return [
+				'outcome'       => 'error',
+				'attachment_id' => $attachment_id,
+				'code'          => 'mcp_file_not_found',
+				'message'       => 'Attachment file does not exist on disk.',
+			];
+		}
+
+		$meta = get_post_meta( $attachment_id, '_wp_attachment_metadata', true );
+		$meta = is_array( $meta ) ? $meta : [];
+		$cur_w = (int) ( $meta['width'] ?? 0 );
+		$cur_h = (int) ( $meta['height'] ?? 0 );
+		$cur_b = (int) ( @filesize( $file_path ) ?: ( $meta['filesize'] ?? 0 ) );
+		$cur_kb = round( $cur_b / 1024, 1 );
+		$would_resize = $cur_w > $max_width;
+
+		if ( $dry_run ) {
+			return [
+				'outcome'           => 'dry_run',
+				'attachment_id'     => $attachment_id,
+				'would_resize'      => $would_resize,
+				'current_width'     => $cur_w,
+				'current_height'    => $cur_h,
+				'current_size_kb'   => $cur_kb,
+				'target_max_width'  => $max_width,
+				'preserve_original' => $preserve_original,
+			];
+		}
+
+		if ( ! $would_resize && $cur_w > 0 ) {
+			return [
+				'outcome'        => 'skipped',
+				'attachment_id'  => $attachment_id,
+				'reason'         => 'already_within_max_width',
+				'current_width'  => $cur_w,
+				'target_max_width' => $max_width,
+			];
+		}
+
+		if ( ! function_exists( 'wp_get_image_editor' ) ) {
+			return [
+				'outcome'       => 'error',
+				'attachment_id' => $attachment_id,
+				'code'          => 'mcp_image_editor_unavailable',
+				'message'       => 'WordPress wp_get_image_editor() is not available on this host.',
+			];
+		}
+
+		$editor = wp_get_image_editor( $file_path );
+		if ( is_wp_error( $editor ) ) {
+			return [
+				'outcome'       => 'error',
+				'attachment_id' => $attachment_id,
+				'code'          => 'mcp_image_editor_unavailable',
+				'message'       => $editor->get_error_message(),
+			];
+		}
+
+		$backup_path = '';
+		if ( $preserve_original ) {
+			$info        = pathinfo( $file_path );
+			$ext         = isset( $info['extension'] ) ? '.' . $info['extension'] : '';
+			$backup_path = ( $info['dirname'] ?? '' ) . DIRECTORY_SEPARATOR . ( $info['filename'] ?? 'image' ) . '.mcp-orig' . $ext;
+			if ( ! file_exists( $backup_path ) ) {
+				@copy( $file_path, $backup_path );
+			}
+		}
+
+		if ( method_exists( $editor, 'set_quality' ) ) {
+			$editor->set_quality( $quality );
+		}
+		$resized = $editor->resize( $max_width, null, false );
+		if ( is_wp_error( $resized ) ) {
+			return [
+				'outcome'       => 'error',
+				'attachment_id' => $attachment_id,
+				'code'          => $resized->get_error_code(),
+				'message'       => $resized->get_error_message(),
+			];
+		}
+
+		$saved = $editor->save( $file_path );
+		if ( is_wp_error( $saved ) ) {
+			return [
+				'outcome'       => 'error',
+				'attachment_id' => $attachment_id,
+				'code'          => $saved->get_error_code(),
+				'message'       => $saved->get_error_message(),
+			];
+		}
+
+		$new_w = (int) ( $saved['width'] ?? $max_width );
+		$new_h = (int) ( $saved['height'] ?? $cur_h );
+		$new_b = (int) ( @filesize( $file_path ) ?: $cur_b );
+
+		$old_meta         = $meta;
+		$meta['width']    = $new_w;
+		$meta['height']   = $new_h;
+		$meta['filesize'] = $new_b;
+		update_post_meta( $attachment_id, '_wp_attachment_metadata', $meta );
+
+		$this->logger->record(
+			'manage_bulk_operations',
+			$attachment_id,
+			'media:resize',
+			(string) wp_json_encode( [ 'width' => $old_meta['width'] ?? $cur_w, 'height' => $old_meta['height'] ?? $cur_h, 'filesize' => $cur_b ] ),
+			(string) wp_json_encode( [ 'width' => $new_w, 'height' => $new_h, 'filesize' => $new_b, 'backup_path' => $backup_path ] ),
+			Audit_Logger::STATUS_APPLIED
+		);
+
+		return [
+			'outcome'       => 'applied',
+			'attachment_id' => $attachment_id,
+			'old_width'     => $cur_w,
+			'new_width'     => $new_w,
+			'new_height'    => $new_h,
+			'old_size_kb'   => $cur_kb,
+			'new_size_kb'   => round( $new_b / 1024, 1 ),
+			'backup_path'   => $backup_path,
+		];
 	}
 }

@@ -80,23 +80,25 @@ class Schema_Runtime {
 			}
 
 			$overrides = self::get_overrides( $post_id );
-			if ( empty( $overrides['disabled_types'] ) && empty( $overrides['disabled_ids'] ) && empty( $overrides['entities'] ) ) {
+			if ( empty( $overrides['disabled_types'] ) && empty( $overrides['disabled_ids'] ) && empty( $overrides['entities'] ) && empty( $overrides['text_patches'] ) ) {
 				return $data;
 			}
 
 			$disabled_types = array_values( array_filter( array_map( 'strval', (array) ( $overrides['disabled_types'] ?? [] ) ) ) );
 			$disabled_ids   = array_values( array_filter( array_map( 'strval', (array) ( $overrides['disabled_ids'] ?? [] ) ) ) );
+			$text_patches   = is_array( $overrides['text_patches'] ?? null ) ? $overrides['text_patches'] : [];
 
 			$has_script_strings = false;
 			$has_json_strings   = false;
 
 			foreach ( $data as $key => $item ) {
 				if ( is_array( $item ) ) {
-					if ( $this->is_protected_node( $item ) ) {
+					if ( ! $this->is_protected_node( $item ) && ( $this->matches_disabled_type( $item, $disabled_types ) || $this->matches_disabled_id( $item, $disabled_ids ) ) ) {
+						unset( $data[ $key ] );
 						continue;
 					}
-					if ( $this->matches_disabled_type( $item, $disabled_types ) || $this->matches_disabled_id( $item, $disabled_ids ) ) {
-						unset( $data[ $key ] );
+					if ( ! empty( $text_patches ) ) {
+						$this->apply_text_patches_to_node( $data[ $key ], $text_patches );
 					}
 					continue;
 				}
@@ -130,11 +132,15 @@ class Schema_Runtime {
 				if ( isset( $decoded['@graph'] ) && is_array( $decoded['@graph'] ) ) {
 					$graph_changed = false;
 					foreach ( $decoded['@graph'] as $g_key => $g_node ) {
-						if ( ! is_array( $g_node ) || $this->is_protected_node( $g_node ) ) {
+						if ( ! is_array( $g_node ) ) {
 							continue;
 						}
-						if ( $this->matches_disabled_type( $g_node, $disabled_types ) || $this->matches_disabled_id( $g_node, $disabled_ids ) ) {
+						if ( ! $this->is_protected_node( $g_node ) && ( $this->matches_disabled_type( $g_node, $disabled_types ) || $this->matches_disabled_id( $g_node, $disabled_ids ) ) ) {
 							unset( $decoded['@graph'][ $g_key ] );
+							$graph_changed = true;
+							continue;
+						}
+						if ( ! empty( $text_patches ) && $this->apply_text_patches_to_node( $decoded['@graph'][ $g_key ], $text_patches ) ) {
 							$graph_changed = true;
 						}
 					}
@@ -152,12 +158,16 @@ class Schema_Runtime {
 					continue;
 				}
 
-				if ( $this->is_protected_node( $decoded ) ) {
+				if ( ! $this->is_protected_node( $decoded ) && ( $this->matches_disabled_type( $decoded, $disabled_types ) || $this->matches_disabled_id( $decoded, $disabled_ids ) ) ) {
+					unset( $data[ $key ] );
 					continue;
 				}
 
-				if ( $this->matches_disabled_type( $decoded, $disabled_types ) || $this->matches_disabled_id( $decoded, $disabled_ids ) ) {
-					unset( $data[ $key ] );
+				if ( ! empty( $text_patches ) && $this->apply_text_patches_to_node( $decoded, $text_patches ) ) {
+					$re_encoded = wp_json_encode( $decoded, JSON_HEX_TAG | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+					if ( is_string( $re_encoded ) && '' !== $re_encoded ) {
+						$data[ $key ] = $is_script ? ( $script_open . $re_encoded . $script_close ) : $re_encoded;
+					}
 				}
 			}
 
@@ -216,9 +226,13 @@ class Schema_Runtime {
 				return;
 			}
 
-			$graph = [];
+			$text_patches = is_array( $overrides['text_patches'] ?? null ) ? $overrides['text_patches'] : [];
+			$graph        = [];
 			foreach ( $overrides['entities'] as $entity ) {
 				if ( is_array( $entity ) && ! empty( $entity['@type'] ) ) {
+					if ( ! empty( $text_patches ) ) {
+						$this->apply_text_patches_to_node( $entity, $text_patches );
+					}
 					$graph[] = $entity;
 				}
 			}
@@ -262,12 +276,13 @@ class Schema_Runtime {
 			}
 
 			$overrides = self::get_overrides( $post_id );
-			if ( empty( $overrides['disabled_types'] ) && empty( $overrides['disabled_ids'] ) && empty( $overrides['entities'] ) ) {
+			if ( empty( $overrides['disabled_types'] ) && empty( $overrides['disabled_ids'] ) && empty( $overrides['entities'] ) && empty( $overrides['text_patches'] ) ) {
 				return $data;
 			}
 
 			$disabled_types = array_values( array_filter( array_map( 'strval', (array) ( $overrides['disabled_types'] ?? [] ) ) ) );
 			$disabled_ids   = array_values( array_filter( array_map( 'strval', (array) ( $overrides['disabled_ids'] ?? [] ) ) ) );
+			$text_patches   = is_array( $overrides['text_patches'] ?? null ) ? $overrides['text_patches'] : [];
 
 			if ( ! empty( $disabled_types ) || ! empty( $disabled_ids ) ) {
 				foreach ( $data as $key => $node ) {
@@ -281,6 +296,14 @@ class Schema_Runtime {
 
 					if ( $this->matches_disabled_type( $node, $disabled_types ) || $this->matches_disabled_id( $node, $disabled_ids ) ) {
 						unset( $data[ $key ] );
+					}
+				}
+			}
+
+			if ( ! empty( $text_patches ) ) {
+				foreach ( $data as $key => $node ) {
+					if ( is_array( $node ) ) {
+						$this->apply_text_patches_to_node( $data[ $key ], $text_patches );
 					}
 				}
 			}
@@ -321,6 +344,7 @@ class Schema_Runtime {
 			'disabled_types' => isset( $decoded['disabled_types'] ) && is_array( $decoded['disabled_types'] ) ? array_values( $decoded['disabled_types'] ) : [],
 			'disabled_ids'   => isset( $decoded['disabled_ids'] ) && is_array( $decoded['disabled_ids'] ) ? array_values( $decoded['disabled_ids'] ) : [],
 			'entities'       => isset( $decoded['entities'] ) && is_array( $decoded['entities'] ) ? $decoded['entities'] : [],
+			'text_patches'   => isset( $decoded['text_patches'] ) && is_array( $decoded['text_patches'] ) ? $decoded['text_patches'] : [],
 		];
 	}
 
@@ -335,9 +359,12 @@ class Schema_Runtime {
 			'entities'       => isset( $overrides['entities'] ) && is_array( $overrides['entities'] )
 				? $overrides['entities']
 				: [],
+			'text_patches'   => isset( $overrides['text_patches'] ) && is_array( $overrides['text_patches'] )
+				? $overrides['text_patches']
+				: [],
 		];
 
-		if ( empty( $normalized['disabled_types'] ) && empty( $normalized['disabled_ids'] ) && empty( $normalized['entities'] ) ) {
+		if ( empty( $normalized['disabled_types'] ) && empty( $normalized['disabled_ids'] ) && empty( $normalized['entities'] ) && empty( $normalized['text_patches'] ) ) {
 			delete_post_meta( $post_id, self::META_KEY );
 			clean_post_cache( $post_id );
 			return true;
@@ -365,7 +392,45 @@ class Schema_Runtime {
 			'disabled_types' => [],
 			'disabled_ids'   => [],
 			'entities'       => [],
+			'text_patches'   => [],
 		];
+	}
+
+	/**
+	 * Apply safe text_patches to a single JSON-LD node without duplicating or removing it.
+	 *
+	 * @param array<string, mixed> $node
+	 * @param array<string, mixed> $text_patches
+	 */
+	private function apply_text_patches_to_node( array &$node, array $text_patches ): bool {
+		$changed = false;
+		$allowed = [ 'headline', 'name', 'description', 'alternateName' ];
+
+		foreach ( $text_patches as $patch ) {
+			if ( ! is_array( $patch ) || empty( $patch['text_fields'] ) || ! is_array( $patch['text_fields'] ) ) {
+				continue;
+			}
+			$t_type = trim( (string) ( $patch['target_type'] ?? '' ) );
+			$t_id   = trim( (string) ( $patch['target_id_contains'] ?? '' ) );
+			if ( '' === $t_type && '' === $t_id ) {
+				continue;
+			}
+			if ( '' !== $t_type && ! $this->matches_disabled_type( $node, [ $t_type ] ) ) {
+				continue;
+			}
+			if ( '' !== $t_id && ! $this->matches_disabled_id( $node, [ $t_id ] ) ) {
+				continue;
+			}
+
+			foreach ( $patch['text_fields'] as $fk => $fv ) {
+				if ( in_array( (string) $fk, $allowed, true ) && is_string( $fv ) && '' !== $fv ) {
+					$node[ (string) $fk ] = $fv;
+					$changed               = true;
+				}
+			}
+		}
+
+		return $changed;
 	}
 
 	private function is_protected_node( array $node ): bool {

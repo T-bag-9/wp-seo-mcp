@@ -43,12 +43,16 @@ class Webhook_Dispatcher {
 	/** @var callable|null */
 	private static $dns_resolver = null;
 
+	/** @var string[] Last CURLOPT_RESOLVE entries pinned via execute_with_pinned_dns (for diagnostics/tests). */
+	private static array $last_pinned_resolve = [];
+
 	public const ALLOWED_EVENTS = [
 		'mutation.applied',
 		'mutation.staged',
 		'mutation.verification_mismatch',
 		'bulk.step_applied',
 		'anomaly.detected',
+		'perf.regression_detected',
 		'health.snapshot',
 		'webhook.test',
 	];
@@ -176,8 +180,16 @@ class Webhook_Dispatcher {
 	 * بازنشانی وضعیت ثبت هوک‌ها و DNS Resolver سفارشی (فقط برای محیط تست CLI).
 	 */
 	public static function reset_hooks_state(): void {
-		self::$hooks_registered = false;
-		self::$dns_resolver     = null;
+		self::$hooks_registered    = false;
+		self::$dns_resolver        = null;
+		self::$last_pinned_resolve = [];
+	}
+
+	/**
+	 * @return string[]
+	 */
+	public static function get_last_pinned_resolve(): array {
+		return self::$last_pinned_resolve;
 	}
 
 	/**
@@ -199,25 +211,40 @@ class Webhook_Dispatcher {
 	 * بررسی IPv4/IPv6 خصوصی/رزروشده، IPv4-mapped IPv6، رکوردهای DNS A و AAAA و Fail-Closed در خطای DNS.
 	 */
 	public static function is_safe_public_url( string $url, bool $https_only = true, ?string $same_site_host = null ): bool {
+		return null !== self::resolve_safe_public_url( $url, $https_only, $same_site_host );
+	}
+
+	/**
+	 * اعتبارسنجی ضد SSRF و بازگرداندن جزئیات DNS اعتبارسنجی‌شده برای Pinning از طریق CURLOPT_RESOLVE
+	 * (جلوگیری از حمله DNS Rebinding میان مرحله اعتبارسنجی و درخواست واقعی HTTP).
+	 *
+	 * @return array{url: string, scheme: string, host: string, port: int, ips: string[], is_ip: bool, resolve_entries: string[]}|null
+	 */
+	public static function resolve_safe_public_url( string $url, bool $https_only = true, ?string $same_site_host = null ): ?array {
 		$trimmed = trim( $url );
 		if ( '' === $trimmed || strlen( $trimmed ) > 2048 || ( $https_only && strlen( $trimmed ) > 500 ) ) {
-			return false;
+			return null;
 		}
 		$parsed = wp_parse_url( $trimmed );
 		if ( ! is_array( $parsed ) || empty( $parsed['scheme'] ) || empty( $parsed['host'] ) ) {
-			return false;
+			return null;
 		}
 		if ( isset( $parsed['user'] ) || isset( $parsed['pass'] ) ) {
-			return false;
+			return null;
 		}
 
 		$scheme = strtolower( (string) $parsed['scheme'] );
 		if ( $https_only ) {
 			if ( 'https' !== $scheme ) {
-				return false;
+				return null;
 			}
 		} elseif ( ! in_array( $scheme, [ 'http', 'https' ], true ) ) {
-			return false;
+			return null;
+		}
+
+		$port = isset( $parsed['port'] ) ? (int) $parsed['port'] : ( 'https' === $scheme ? 443 : 80 );
+		if ( $port < 1 || $port > 65535 ) {
+			return null;
 		}
 
 		$host = strtolower( trim( (string) $parsed['host'], '[]' ) );
@@ -229,31 +256,117 @@ class Webhook_Dispatcher {
 			|| str_ends_with( $host, '.internal' )
 			|| str_ends_with( $host, '.localhost' )
 		) {
-			return false;
+			return null;
 		}
 
 		if ( filter_var( $host, FILTER_VALIDATE_IP ) ) {
-			return self::is_safe_public_ip( $host );
+			if ( ! self::is_safe_public_ip( $host ) ) {
+				return null;
+			}
+			return [
+				'url'             => $trimmed,
+				'scheme'          => $scheme,
+				'host'            => $host,
+				'port'            => $port,
+				'ips'             => [ $host ],
+				'is_ip'           => true,
+				'resolve_entries' => [],
+			];
 		}
 
 		// Same-site host in broken-link probe skips external DNS resolution check.
 		if ( null !== $same_site_host && '' !== $same_site_host && strtolower( $same_site_host ) === $host ) {
-			return true;
+			return [
+				'url'             => $trimmed,
+				'scheme'          => $scheme,
+				'host'            => $host,
+				'port'            => $port,
+				'ips'             => [],
+				'is_ip'           => false,
+				'resolve_entries' => [],
+			];
 		}
 
 		$ips = self::resolve_host_ips( $host );
 		if ( empty( $ips ) ) {
 			// Fail-Closed: unresolvable hostname is never treated as safe.
-			return false;
+			return null;
 		}
 
+		$validated_ips = [];
 		foreach ( $ips as $ip ) {
 			if ( ! self::is_safe_public_ip( $ip ) ) {
-				return false;
+				return null;
 			}
+			$validated_ips[] = trim( $ip, " \t\n\r\0\x0B[]" );
 		}
 
-		return true;
+		$formatted_ips = array_map(
+			static fn( string $ip ): string => ( false !== strpos( $ip, ':' ) ) ? '[' . $ip . ']' : $ip,
+			$validated_ips
+		);
+
+		return [
+			'url'             => $trimmed,
+			'scheme'          => $scheme,
+			'host'            => $host,
+			'port'            => $port,
+			'ips'             => $validated_ips,
+			'is_ip'           => false,
+			'resolve_entries' => [ $host . ':' . $port . ':' . implode( ',', $formatted_ips ) ],
+		];
+	}
+
+	/**
+	 * اجرای درخواست HTTP با Pin کردن DNS معتبر در libcurl (CURLOPT_RESOLVE) از طریق هوک http_api_curl
+	 * تا از DNS Rebinding جلوگیری شود و پس از پایان درخواست هوک به‌صورت تضمینی حذف گردد.
+	 *
+	 * @param array{url: string, scheme: string, host: string, port: int, ips: string[], is_ip: bool, resolve_entries: string[]} $resolved
+	 * @param callable $request_fn
+	 * @return mixed
+	 */
+	public static function execute_with_pinned_dns( array $resolved, callable $request_fn ) {
+		$resolve_entries           = is_array( $resolved['resolve_entries'] ?? null ) ? $resolved['resolve_entries'] : [];
+		self::$last_pinned_resolve = $resolve_entries;
+
+		if ( empty( $resolve_entries ) || ! function_exists( 'add_action' ) ) {
+			return $request_fn();
+		}
+
+		$target_host = strtolower( (string) ( $resolved['host'] ?? '' ) );
+		$target_port = (int) ( $resolved['port'] ?? 443 );
+
+		$pin_callback = static function ( $handle, $parsed_args = null, $req_url = '' ) use ( $target_host, $target_port, $resolve_entries ): void {
+			if ( is_string( $req_url ) && '' !== $req_url ) {
+				$req_parts = wp_parse_url( $req_url );
+				$req_host  = is_array( $req_parts ) ? strtolower( trim( (string) ( $req_parts['host'] ?? '' ), '[]' ) ) : '';
+				$req_sch   = is_array( $req_parts ) ? strtolower( (string) ( $req_parts['scheme'] ?? 'https' ) ) : 'https';
+				$req_port  = ( is_array( $req_parts ) && isset( $req_parts['port'] ) )
+					? (int) $req_parts['port']
+					: ( 'https' === $req_sch ? 443 : 80 );
+				if ( '' !== $req_host && ( $req_host !== $target_host || $req_port !== $target_port ) ) {
+					return;
+				}
+			}
+
+			if ( function_exists( 'curl_setopt' ) && ( is_resource( $handle ) || $handle instanceof \CurlHandle ) ) {
+				if ( defined( 'CURLOPT_RESOLVE' ) ) {
+					@curl_setopt( $handle, CURLOPT_RESOLVE, $resolve_entries );
+				}
+				if ( defined( 'CURLOPT_FOLLOWLOCATION' ) && is_array( $parsed_args ) && 0 === (int) ( $parsed_args['redirection'] ?? 0 ) ) {
+					@curl_setopt( $handle, CURLOPT_FOLLOWLOCATION, false );
+				}
+			}
+		};
+
+		add_action( 'http_api_curl', $pin_callback, 99, 3 );
+		try {
+			return $request_fn();
+		} finally {
+			if ( function_exists( 'remove_action' ) ) {
+				remove_action( 'http_api_curl', $pin_callback, 99 );
+			}
+		}
 	}
 
 	/**
@@ -942,8 +1055,9 @@ class Webhook_Dispatcher {
 				continue;
 			}
 
-			$url = (string) ( $row['url'] ?? '' );
-			if ( ! self::is_safe_webhook_url( $url ) ) {
+			$url      = (string) ( $row['url'] ?? '' );
+			$resolved = self::resolve_safe_public_url( $url, true, null );
+			if ( null === $resolved ) {
 				$failed++;
 				$deliveries[] = [
 					'webhook_id' => $id,
@@ -986,23 +1100,26 @@ class Webhook_Dispatcher {
 			$raw_body    = (string) wp_json_encode( $payload_arr, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 			$signature   = self::compute_signature( $raw_body, $timestamp, $secret );
 
-			$res = wp_safe_remote_post(
-				$url,
-				[
-					'timeout'            => 5,
-					'redirection'        => 0,
-					'reject_unsafe_urls' => true,
-					'headers'            => [
-						'Content-Type'              => 'application/json; charset=utf-8',
-						'User-Agent'                => 'WP-SEO-MCP-Webhook/' . ( defined( 'WP_SEO_MCP_VERSION' ) ? WP_SEO_MCP_VERSION : '2.6.0' ),
-						'X-WP-SEO-MCP-Event'        => $clean_event,
-						'X-WP-SEO-MCP-Delivery'     => $delivery_id,
-						'X-WP-SEO-MCP-Timestamp'    => $timestamp,
-						'X-WP-SEO-MCP-Signature'    => $signature,
-						'X-WP-SEO-MCP-Site-Id'      => $site_id,
-					],
-					'body'               => $raw_body,
-				]
+			$res = self::execute_with_pinned_dns(
+				$resolved,
+				static fn() => wp_safe_remote_post(
+					$url,
+					[
+						'timeout'            => 5,
+						'redirection'        => 0,
+						'reject_unsafe_urls' => true,
+						'headers'            => [
+							'Content-Type'              => 'application/json; charset=utf-8',
+							'User-Agent'                => 'WP-SEO-MCP-Webhook/' . ( defined( 'WP_SEO_MCP_VERSION' ) ? WP_SEO_MCP_VERSION : '4.1.0' ),
+							'X-WP-SEO-MCP-Event'        => $clean_event,
+							'X-WP-SEO-MCP-Delivery'     => $delivery_id,
+							'X-WP-SEO-MCP-Timestamp'    => $timestamp,
+							'X-WP-SEO-MCP-Signature'    => $signature,
+							'X-WP-SEO-MCP-Site-Id'      => $site_id,
+						],
+						'body'               => $raw_body,
+					]
+				)
 			);
 
 			$modified                 = true;

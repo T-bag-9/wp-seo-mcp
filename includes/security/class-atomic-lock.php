@@ -19,6 +19,30 @@ class Atomic_Lock {
 	public const LOCK_TTL_SECONDS = 10;
 
 	/**
+	 * Execute a callback under a shared per-post atomic lock (prevents lost updates across single, batch, staged, and rollback mutations).
+	 *
+	 * @return mixed
+	 */
+	public static function with_post_lock( int $post_id, callable $callback ) {
+		if ( $post_id <= 0 ) {
+			return $callback();
+		}
+		$lock_key   = 'wp_seo_mcp_post_mut_' . $post_id;
+		$lock_token = self::acquire( $lock_key, self::LOCK_TTL_SECONDS, 1500 );
+		if ( null === $lock_token ) {
+			return new \WP_Error(
+				'mcp_concurrent_mutation',
+				'Another mutation is currently in progress for this post. Please retry shortly.'
+			);
+		}
+		try {
+			return $callback();
+		} finally {
+			self::release( $lock_key, $lock_token );
+		}
+	}
+
+	/**
 	 * Acquire an owner-identified atomic lock in {$wpdb->options}.
 	 *
 	 * @return string|null Exact lock value ("{expires_at}:{owner_token}") on success, or null on failure.

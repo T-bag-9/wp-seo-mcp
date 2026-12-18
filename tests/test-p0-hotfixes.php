@@ -162,7 +162,7 @@ function run_p0_hotfixes_tests(): void {
 declare(strict_types=1);
 define('ABSPATH', __DIR__ . '/');
 $GLOBALS['opts'] = [
-	'wp_seo_mcp_db_version' => '2.3.0',
+	'wp_seo_mcp_db_version' => '2.4.0',
 	'wp_seo_mcp_llms_txt'   => "# Cold Boot LLMS\n> OK",
 	'wp_seo_mcp_settings'   => ['allowed_post_types' => ['post', 'page']],
 ];

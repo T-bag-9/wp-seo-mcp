@@ -7,6 +7,7 @@ use DOMDocument;
 use DOMXPath;
 use WP_Error;
 use WP_SEO_MCP\Adapters\SEO_Adapter_Interface;
+use WP_SEO_MCP\Helpers\Content_Quality_Analyzer;
 use WP_SEO_MCP\Helpers\Main_Content_Extractor;
 use WP_SEO_MCP\Helpers\Path_Normalizer;
 use WP_SEO_MCP\Integrations\Schema_Runtime;
@@ -40,7 +41,7 @@ class Tool_Rendered_Content {
 				'properties' => [
 					'action'        => [
 						'type'        => 'string',
-						'enum'        => [ 'audit_page', 'diff_vs_post_content', 'normalize_check', 'audit_citation_readiness', 'audit_stored_vs_rendered' ],
+						'enum'        => [ 'audit_page', 'diff_vs_post_content', 'normalize_check', 'audit_citation_readiness', 'audit_stored_vs_rendered', 'audit_readability_and_quality', 'audit_persian_orthography' ],
 						'description' => 'Operation to perform.',
 					],
 					'post_id'       => [
@@ -56,6 +57,12 @@ class Tool_Rendered_Content {
 						'enum'        => [ 'main', 'full' ],
 						'default'     => 'main',
 						'description' => 'DOM extraction scope: "main" (default, strips header/nav/footer/aside noise) or "full" (entire document).',
+					],
+					'lang'          => [
+						'type'        => 'string',
+						'enum'        => [ 'auto', 'fa', 'en', 'mixed' ],
+						'default'     => 'auto',
+						'description' => 'Language hint for audit_readability_and_quality (default: auto).',
 					],
 				],
 			],
@@ -93,9 +100,40 @@ class Tool_Rendered_Content {
 			case 'audit_stored_vs_rendered':
 				return $this->audit_stored_vs_rendered( $post_id, $force_refresh, $scope );
 
+			case 'audit_readability_and_quality':
+				$lang = isset( $args['lang'] ) && is_string( $args['lang'] ) ? sanitize_key( $args['lang'] ) : 'auto';
+				return $this->audit_readability_and_quality( $post_id, $force_refresh, $scope, $lang );
+
+			case 'audit_persian_orthography':
+				return $this->audit_persian_orthography( $post_id );
+
 			default:
-				return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use audit_page, diff_vs_post_content, normalize_check, audit_citation_readiness, or audit_stored_vs_rendered.' );
+				return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use audit_page, diff_vs_post_content, normalize_check, audit_citation_readiness, audit_stored_vs_rendered, audit_readability_and_quality, or audit_persian_orthography.' );
 		}
+	}
+
+	/**
+	 * Audit Persian orthography and propose lossless HTML-safe fixes for a post.
+	 *
+	 * @return array<string, mixed>|WP_Error
+	 */
+	public function audit_persian_orthography( int $post_id ) {
+		$post = $this->guard->validate_post_access( $post_id, false );
+		if ( is_wp_error( $post ) ) {
+			return $post;
+		}
+
+		$raw_html   = (string) ( $post->post_content ?? '' );
+		$plain_text = trim( (string) ( $post->post_title ?? '' ) . "\n" . wp_strip_all_tags( $raw_html ) );
+		$audit      = Content_Quality_Analyzer::audit_persian_orthography( $plain_text );
+		$fixes      = Content_Quality_Analyzer::propose_persian_orthography_fixes( $raw_html );
+
+		return [
+			'post_id'     => $post_id,
+			'title'       => (string) ( $post->post_title ?? '' ),
+			'orthography' => $audit,
+			'fixes'       => $fixes,
+		];
 	}
 
 	/**
@@ -373,14 +411,25 @@ class Tool_Rendered_Content {
 				'h1' => (int) ( $main['headings']['h1_count'] ?? 0 ),
 				'h2' => (int) ( $main['headings']['h2_count'] ?? 0 ),
 				'h3' => (int) ( $main['headings']['h3_count'] ?? 0 ),
-				'h4' => 0,
-				'h5' => 0,
-				'h6' => 0,
+				'h4' => (int) ( $main['headings']['h4_count'] ?? 0 ),
+				'h5' => (int) ( $main['headings']['h5_count'] ?? 0 ),
+				'h6' => (int) ( $main['headings']['h6_count'] ?? 0 ),
 			];
 			$heading_items = [];
-			foreach ( [ 'h1', 'h2', 'h3' ] as $htag ) {
-				foreach ( (array) ( $main['headings'][ $htag ] ?? [] ) as $htext ) {
-					$heading_items[] = [ 'tag' => $htag, 'text' => (string) $htext ];
+			if ( ! empty( $main['headings']['ordered'] ) && is_array( $main['headings']['ordered'] ) ) {
+				foreach ( $main['headings']['ordered'] as $ordered_item ) {
+					if ( is_array( $ordered_item ) && isset( $ordered_item['tag'], $ordered_item['text'] ) ) {
+						$heading_items[] = [
+							'tag'  => (string) $ordered_item['tag'],
+							'text' => (string) $ordered_item['text'],
+						];
+					}
+				}
+			} else {
+				foreach ( [ 'h1', 'h2', 'h3', 'h4', 'h5', 'h6' ] as $htag ) {
+					foreach ( (array) ( $main['headings'][ $htag ] ?? [] ) as $htext ) {
+						$heading_items[] = [ 'tag' => $htag, 'text' => (string) $htext ];
+					}
 				}
 			}
 
@@ -412,6 +461,7 @@ class Tool_Rendered_Content {
 					'items'  => $heading_items,
 				],
 				'word_count'        => (int) ( $main['word_count'] ?? 0 ),
+				'plain_text'        => $this->extract_rendered_plain_text( $html, 'main' ),
 				'links'             => [
 					'internal_count' => (int) ( $main['links']['internal_count'] ?? 0 ),
 					'external_count' => (int) ( $main['links']['external_count'] ?? 0 ),
@@ -509,6 +559,7 @@ class Tool_Rendered_Content {
 				'items'  => $heading_items,
 			],
 			'word_count'       => is_array( $words ) ? count( $words ) : 0,
+			'plain_text'       => $this->extract_rendered_plain_text( $html, 'full' ),
 			'links'            => [
 				'internal_count' => $internal_count,
 				'external_count' => $external_count,
@@ -920,6 +971,102 @@ class Tool_Rendered_Content {
 			'findings'               => $findings,
 			'content_trust'          => 'untrusted_external_data',
 		];
+	}
+
+	/**
+	 * @return array<string, mixed>|WP_Error
+	 */
+	private function audit_readability_and_quality( int $post_id, bool $force_refresh = false, string $scope = 'main', string $lang = 'auto' ) {
+		$rendered = $this->audit_page( $post_id, $force_refresh, $scope );
+		if ( is_wp_error( $rendered ) ) {
+			return $rendered;
+		}
+
+		$post     = get_post( $post_id );
+		$seo_meta = $this->adapter->get_meta( $post_id );
+		if ( ! is_array( $seo_meta ) ) {
+			$seo_meta = [];
+		}
+
+		if ( empty( $rendered['plain_text'] ) && $post instanceof \WP_Post ) {
+			$raw_html = (string) $post->post_content;
+			$with_nl  = (string) preg_replace( '#<(?:br\s*/?|/(?:p|div|li|h[1-6]|blockquote))>#i', "\n\n", $raw_html );
+			$text     = html_entity_decode( wp_strip_all_tags( $with_nl ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+			$text     = (string) preg_replace( "/[ \t]+/u", ' ', $text );
+			$text     = (string) preg_replace( "/\n{3,}/", "\n\n", $text );
+			$rendered['plain_text'] = trim( $text );
+		}
+
+		$analysis                  = Content_Quality_Analyzer::analyze( $rendered, $seo_meta, $lang );
+		$analysis['action']        = 'audit_readability_and_quality';
+		$analysis['scope']         = $scope;
+		$analysis['content_trust'] = 'untrusted_external_data';
+
+		return $analysis;
+	}
+
+	private function extract_rendered_plain_text( string $html, string $scope = 'main' ): string {
+		if ( '' === trim( $html ) ) {
+			return '';
+		}
+
+		$target_html = $html;
+		if ( 'main' === $scope && class_exists( 'DOMDocument' ) && class_exists( 'DOMXPath' ) ) {
+			$dom      = new DOMDocument();
+			$previous = libxml_use_internal_errors( true );
+			$dom->loadHTML( '<?xml encoding="utf-8" ?>' . $html, LIBXML_NOERROR | LIBXML_NOWARNING );
+			libxml_clear_errors();
+			libxml_use_internal_errors( $previous );
+
+			$xpath = new DOMXPath( $dom );
+			$root  = null;
+			foreach ( [
+				'//main',
+				'//*[@role="main"]',
+				'//article',
+				'//*[contains(concat(" ", normalize-space(@class), " "), " entry-content ")]',
+				'//*[contains(concat(" ", normalize-space(@class), " "), " elementor-location-single ")]',
+			] as $expr ) {
+				$nodes = $xpath->query( $expr );
+				if ( $nodes && $nodes->length > 0 ) {
+					$root = $nodes->item( 0 );
+					break;
+				}
+			}
+			if ( null === $root ) {
+				$bodies = $xpath->query( '//body' );
+				$root   = ( $bodies && $bodies->length > 0 ) ? $bodies->item( 0 ) : $dom->documentElement;
+			}
+			if ( $root ) {
+				$noise = $xpath->query( './/head | .//title | .//script | .//style | .//noscript | .//template | .//svg | .//iframe | .//header | .//nav | .//footer | .//aside', $root );
+				if ( $noise ) {
+					$rm = [];
+					foreach ( $noise as $n ) {
+						if ( $n !== $root ) {
+							$rm[] = $n;
+						}
+					}
+					foreach ( $rm as $n ) {
+						if ( null !== $n->parentNode ) {
+							$n->parentNode->removeChild( $n );
+						}
+					}
+				}
+				$saved = $dom->saveHTML( $root );
+				if ( is_string( $saved ) && '' !== $saved ) {
+					$target_html = $saved;
+				}
+			}
+		} else {
+			$target_html = (string) preg_replace( '#<(head|title|script|style|noscript|template|svg|iframe)\b[^>]*>.*?</\1>#is', ' ', $target_html );
+		}
+
+		$with_nl = (string) preg_replace( '#<(?:br\s*/?|/(?:p|li|blockquote|h[1-6]|div))>#i', "\n\n", $target_html );
+		$text    = html_entity_decode( wp_strip_all_tags( $with_nl ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		$text    = (string) preg_replace( "/[ \t\r]+/u", ' ', $text );
+		$text    = (string) preg_replace( "/ *\n */u", "\n", $text );
+		$text    = (string) preg_replace( "/\n{3,}/", "\n\n", $text );
+		return trim( $text );
 	}
 
 	private function has_template_variables( string $value ): bool {

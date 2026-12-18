@@ -101,19 +101,41 @@ class Main_Content_Extractor {
 
 			self::strip_noise_nodes( $xpath, $root_node, $noise_tags, 'main' === $scope );
 
-			// استخراج تیترها
-			$headings = [
+			// استخراج تیترها (H1 تا H6 با شمارنده واقعی جدا از سقف نمونه و ترتیب DOM)
+			$headings         = [
 				'h1' => [],
 				'h2' => [],
 				'h3' => [],
+				'h4' => [],
+				'h5' => [],
+				'h6' => [],
 			];
-			$h_nodes  = $xpath->query( './/h1 | .//h2 | .//h3', $root_node );
+			$heading_counts   = [
+				'h1' => 0,
+				'h2' => 0,
+				'h3' => 0,
+				'h4' => 0,
+				'h5' => 0,
+				'h6' => 0,
+			];
+			$ordered_headings = [];
+			$h_nodes          = $xpath->query( './/h1 | .//h2 | .//h3 | .//h4 | .//h5 | .//h6', $root_node );
 			if ( $h_nodes ) {
 				foreach ( $h_nodes as $node ) {
 					$tag  = strtolower( $node->nodeName );
 					$text = self::clean_text( $node->textContent );
-					if ( '' !== $text && isset( $headings[ $tag ] ) && count( $headings[ $tag ] ) < 20 ) {
-						$headings[ $tag ][] = Path_Normalizer::utf8_substr( $text, 140 );
+					if ( '' !== $text && isset( $headings[ $tag ] ) ) {
+						++$heading_counts[ $tag ];
+						$truncated = Path_Normalizer::utf8_substr( $text, 140 );
+						if ( count( $headings[ $tag ] ) < 20 ) {
+							$headings[ $tag ][] = $truncated;
+						}
+						if ( count( $ordered_headings ) < 60 ) {
+							$ordered_headings[] = [
+								'tag'  => $tag,
+								'text' => $truncated,
+							];
+						}
 					}
 				}
 			}
@@ -210,12 +232,19 @@ class Main_Content_Extractor {
 				'container_matched' => $container_matched,
 				'word_count'        => $word_count,
 				'headings'          => [
-					'h1_count' => count( $headings['h1'] ),
-					'h2_count' => count( $headings['h2'] ),
-					'h3_count' => count( $headings['h3'] ),
+					'h1_count' => $heading_counts['h1'],
+					'h2_count' => $heading_counts['h2'],
+					'h3_count' => $heading_counts['h3'],
+					'h4_count' => $heading_counts['h4'],
+					'h5_count' => $heading_counts['h5'],
+					'h6_count' => $heading_counts['h6'],
 					'h1'       => $headings['h1'],
 					'h2'       => $headings['h2'],
 					'h3'       => $headings['h3'],
+					'h4'       => $headings['h4'],
+					'h5'       => $headings['h5'],
+					'h6'       => $headings['h6'],
+					'ordered'  => $ordered_headings,
 				],
 				'links'             => [
 					'internal_count'     => $internal_count,
@@ -289,9 +318,16 @@ class Main_Content_Extractor {
 				'h1_count' => 0,
 				'h2_count' => 0,
 				'h3_count' => 0,
+				'h4_count' => 0,
+				'h5_count' => 0,
+				'h6_count' => 0,
 				'h1'       => [],
 				'h2'       => [],
 				'h3'       => [],
+				'h4'       => [],
+				'h5'       => [],
+				'h6'       => [],
+				'ordered'  => [],
 			],
 			'links'             => [
 				'internal_count'     => 0,
@@ -319,17 +355,24 @@ class Main_Content_Extractor {
 		$res               = self::empty_result( $scope, 'regex_fallback' );
 		$res['word_count'] = self::count_words( $text );
 
-		if ( preg_match_all( '#<(h[1-3])\b[^>]*>(.*?)</\1>#is', $clean, $hm, PREG_SET_ORDER ) ) {
+		if ( preg_match_all( '#<(h[1-6])\b[^>]*>(.*?)</\1>#is', $clean, $hm, PREG_SET_ORDER ) ) {
 			foreach ( $hm as $row ) {
 				$tag = strtolower( $row[1] );
 				$val = self::clean_text( wp_strip_all_tags( $row[2] ) );
-				if ( '' !== $val && count( $res['headings'][ $tag ] ) < 20 ) {
-					$res['headings'][ $tag ][] = Path_Normalizer::utf8_substr( $val, 140 );
+				if ( '' !== $val && isset( $res['headings'][ $tag ] ) ) {
+					++$res['headings'][ $tag . '_count' ];
+					$truncated = Path_Normalizer::utf8_substr( $val, 140 );
+					if ( count( $res['headings'][ $tag ] ) < 20 ) {
+						$res['headings'][ $tag ][] = $truncated;
+					}
+					if ( count( $res['headings']['ordered'] ) < 60 ) {
+						$res['headings']['ordered'][] = [
+							'tag'  => $tag,
+							'text' => $truncated,
+						];
+					}
 				}
 			}
-			$res['headings']['h1_count'] = count( $res['headings']['h1'] );
-			$res['headings']['h2_count'] = count( $res['headings']['h2'] );
-			$res['headings']['h3_count'] = count( $res['headings']['h3'] );
 		}
 
 		if ( preg_match_all( '#<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>#is', $clean, $am, PREG_SET_ORDER ) ) {

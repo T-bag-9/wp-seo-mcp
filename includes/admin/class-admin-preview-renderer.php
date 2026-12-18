@@ -30,6 +30,10 @@ class Admin_Preview_Renderer {
 .wp-seo-mcp-diff-label{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:11px;font-weight:600;margin-bottom:4px;color:#50575e}
 .wp-seo-mcp-diff-del{background:#fce8e6;color:#a50e0e;text-decoration:line-through;padding:0 2px;border-radius:2px}
 .wp-seo-mcp-diff-ins{background:#e6f4ea;color:#137333;padding:0 2px;border-radius:2px;font-weight:600}
+.wp-seo-mcp-batch-table{width:100%;border-collapse:collapse;font-size:12px;background:#fff;margin-top:4px}
+.wp-seo-mcp-batch-table th,.wp-seo-mcp-batch-table td{border:1px solid #dcdcde;padding:6px 8px;vertical-align:top;text-align:start;word-break:break-word}
+.wp-seo-mcp-batch-table th{background:#f0f0f1;font-weight:600;color:#1d2327}
+.wp-seo-mcp-batch-badge{display:inline-block;background:#f0f6fc;color:#2271b1;border:1px solid #c3c4c7;border-radius:3px;padding:0 4px;font-size:11px;font-family:Consolas,Monaco,monospace}
 CSS;
 	}
 
@@ -90,6 +94,11 @@ CSS;
 	 * @param mixed $after  مقدار جدید.
 	 */
 	public static function render_diff( $before, $after ): string {
+		$batch_table = self::maybe_render_widget_batch_diff( $before, $after );
+		if ( null !== $batch_table ) {
+			return $batch_table;
+		}
+
 		$before_str = self::stringify_value( $before );
 		$after_str  = self::stringify_value( $after );
 
@@ -119,6 +128,220 @@ CSS;
 		$html .= '</div></div>';
 
 		return $html;
+	}
+
+	/**
+	 * رندر جدول Diff چندردیفه برای تغییرات گروهی ویجت‌های المنتور (elementor:widget_batch).
+	 *
+	 * @param mixed $before آرایه یا JSON قبلی با کلید items.
+	 * @param mixed $after  آرایه یا JSON جدید با کلید items.
+	 */
+	public static function render_widget_batch_diff( $before, $after ): string {
+		$before_items = self::extract_batch_items( $before );
+		$after_items  = self::extract_batch_items( $after );
+
+		if ( empty( $after_items ) && empty( $before_items ) ) {
+			return self::render_diff( self::stringify_value( $before ), self::stringify_value( $after ) );
+		}
+
+		$before_map = [];
+		foreach ( $before_items as $b_item ) {
+			$key                = (string) ( $b_item['widget_id'] ?? '' ) . ':' . (string) ( $b_item['field'] ?? '' );
+			$before_map[ $key ] = $b_item;
+		}
+
+		$rows_source = ! empty( $after_items ) ? $after_items : $before_items;
+		$dir         = self::detect_direction( self::stringify_value( $after_items ) );
+
+		$html  = '<div class="wp-seo-mcp-diff-box" dir="' . esc_attr( $dir ) . '">';
+		$html .= '<div class="wp-seo-mcp-diff-label">Elementor Widget Batch (' . count( $rows_source ) . ' item' . ( 1 === count( $rows_source ) ? '' : 's' ) . ')</div>';
+		$html .= '<table class="wp-seo-mcp-batch-table"><thead><tr>';
+		$html .= '<th>Widget ID</th><th>Field</th><th>Before</th><th>After</th>';
+		$html .= '</tr></thead><tbody>';
+
+		foreach ( $rows_source as $a_item ) {
+			$wid   = (string) ( $a_item['widget_id'] ?? '' );
+			$wtype = (string) ( $a_item['widget_type'] ?? '' );
+			$field = (string) ( $a_item['field'] ?? '' );
+			$key   = $wid . ':' . $field;
+			$b     = $before_map[ $key ] ?? [];
+
+			$before_parts = [];
+			$after_parts  = [];
+
+			if ( array_key_exists( 'text', $a_item ) || array_key_exists( 'text', $b ) ) {
+				$b_text         = self::utf8_truncate( (string) ( $b['text'] ?? '' ), 300 );
+				$a_text         = self::utf8_truncate( (string) ( $a_item['text'] ?? '' ), 300 );
+				$before_parts[] = '<span class="wp-seo-mcp-diff-del">' . esc_html( '' !== $b_text ? $b_text : '(empty)' ) . '</span>';
+				$after_parts[]  = '<span class="wp-seo-mcp-diff-ins">' . esc_html( '' !== $a_text ? $a_text : '(empty)' ) . '</span>';
+			}
+
+			if ( array_key_exists( 'tag', $a_item ) || array_key_exists( 'tag', $b ) ) {
+				$b_tag          = (string) ( $b['tag'] ?? '' );
+				$a_tag          = (string) ( $a_item['tag'] ?? '' );
+				$before_parts[] = '<div><span class="wp-seo-mcp-batch-badge">&lt;' . esc_html( $b_tag ) . '&gt;</span></div>';
+				$after_parts[]  = '<div><span class="wp-seo-mcp-batch-badge">&lt;' . esc_html( $a_tag ) . '&gt;</span></div>';
+			}
+
+			$html .= '<tr>';
+			$html .= '<td dir="ltr"><code>' . esc_html( $wid ) . '</code>'
+				. ( '' !== $wtype ? '<br><small>' . esc_html( $wtype ) . '</small>' : '' ) . '</td>';
+			$html .= '<td dir="ltr"><code>' . esc_html( $field ) . '</code></td>';
+			$html .= '<td>' . implode( '', $before_parts ) . '</td>';
+			$html .= '<td>' . implode( '', $after_parts ) . '</td>';
+			$html .= '</tr>';
+		}
+
+		$html .= '</tbody></table></div>';
+		return $html;
+	}
+
+	/**
+	 * @param mixed $before
+	 * @param mixed $after
+	 */
+	private static function maybe_render_widget_batch_diff( $before, $after ): ?string {
+		$after_items = self::extract_batch_items( $after );
+		if ( ! empty( $after_items ) ) {
+			return self::render_widget_batch_diff( $before, $after );
+		}
+		$ch_items = self::extract_classic_html_batch_items( $after );
+		if ( ! empty( $ch_items ) ) {
+			return self::render_classic_html_batch_diff( $before, $after );
+		}
+		return null;
+	}
+
+	/**
+	 * رندر جدول Diff چندردیفه برای تغییرات گروهی Classic HTML (classic_html:batch).
+	 *
+	 * @param mixed $before
+	 * @param mixed $after
+	 */
+	public static function render_classic_html_batch_diff( $before, $after ): string {
+		$before_items = self::extract_classic_html_batch_items( $before );
+		$after_items  = self::extract_classic_html_batch_items( $after );
+
+		if ( empty( $after_items ) && empty( $before_items ) ) {
+			return self::render_diff( self::stringify_value( $before ), self::stringify_value( $after ) );
+		}
+
+		$before_map = [];
+		foreach ( $before_items as $b_item ) {
+			$before_map[ (string) ( $b_item['node_path'] ?? '' ) ] = $b_item;
+		}
+
+		$rows_source = ! empty( $after_items ) ? $after_items : $before_items;
+		$dir         = self::detect_direction( self::stringify_value( $after_items ) );
+
+		$html  = '<div class="wp-seo-mcp-diff-box" dir="' . esc_attr( $dir ) . '">';
+		$html .= '<div class="wp-seo-mcp-diff-label">Classic HTML Batch (' . count( $rows_source ) . ' node' . ( 1 === count( $rows_source ) ? '' : 's' ) . ')</div>';
+		$html .= '<table class="wp-seo-mcp-batch-table"><thead><tr>';
+		$html .= '<th>Node Path</th><th>Tag</th><th>Before</th><th>After</th>';
+		$html .= '</tr></thead><tbody>';
+
+		foreach ( $rows_source as $a_item ) {
+			$path = (string) ( $a_item['node_path'] ?? '' );
+			$tag  = (string) ( $a_item['tag'] ?? '' );
+			$b    = $before_map[ $path ] ?? [];
+
+			$before_parts = [];
+			$after_parts  = [];
+
+			if ( array_key_exists( 'text', $a_item ) || array_key_exists( 'text', $b ) ) {
+				$b_text         = self::utf8_truncate( (string) ( $b['text'] ?? '' ), 300 );
+				$a_text         = self::utf8_truncate( (string) ( $a_item['text'] ?? '' ), 300 );
+				$before_parts[] = '<span class="wp-seo-mcp-diff-del">' . esc_html( '' !== $b_text ? $b_text : '(empty)' ) . '</span>';
+				$after_parts[]  = '<span class="wp-seo-mcp-diff-ins">' . esc_html( '' !== $a_text ? $a_text : '(empty)' ) . '</span>';
+			}
+
+			if ( array_key_exists( 'href', $a_item ) || array_key_exists( 'href', $b ) ) {
+				$before_parts[] = '<div><code>href: ' . esc_html( (string) ( $b['href'] ?? '' ) ) . '</code></div>';
+				$after_parts[]  = '<div><code>href: ' . esc_html( (string) ( $a_item['href'] ?? '' ) ) . '</code></div>';
+			}
+
+			if ( array_key_exists( 'is_external', $a_item ) || array_key_exists( 'is_external', $b ) ) {
+				$b_ext          = ! empty( $b['is_external'] ) ? 'true' : 'false';
+				$a_ext          = ! empty( $a_item['is_external'] ) ? 'true' : 'false';
+				$before_parts[] = '<div><span class="wp-seo-mcp-batch-badge">external=' . esc_html( $b_ext ) . '</span></div>';
+				$after_parts[]  = '<div><span class="wp-seo-mcp-batch-badge">external=' . esc_html( $a_ext ) . '</span></div>';
+			}
+
+			if ( array_key_exists( 'nofollow', $a_item ) || array_key_exists( 'nofollow', $b ) ) {
+				$b_nf           = ! empty( $b['nofollow'] ) ? 'true' : 'false';
+				$a_nf           = ! empty( $a_item['nofollow'] ) ? 'true' : 'false';
+				$before_parts[] = '<div><span class="wp-seo-mcp-batch-badge">nofollow=' . esc_html( $b_nf ) . '</span></div>';
+				$after_parts[]  = '<div><span class="wp-seo-mcp-batch-badge">nofollow=' . esc_html( $a_nf ) . '</span></div>';
+			}
+
+			$html .= '<tr>';
+			$html .= '<td dir="ltr"><code>' . esc_html( $path ) . '</code></td>';
+			$html .= '<td dir="ltr"><span class="wp-seo-mcp-batch-badge">&lt;' . esc_html( $tag ) . '&gt;</span></td>';
+			$html .= '<td>' . implode( '', $before_parts ) . '</td>';
+			$html .= '<td>' . implode( '', $after_parts ) . '</td>';
+			$html .= '</tr>';
+		}
+
+		$html .= '</tbody></table></div>';
+		return $html;
+	}
+
+	/**
+	 * @param mixed $value
+	 * @return array<int, array<string, mixed>>
+	 */
+	private static function extract_classic_html_batch_items( $value ): array {
+		$decoded = null;
+		if ( is_array( $value ) ) {
+			$decoded = $value;
+		} elseif ( is_string( $value ) && '' !== trim( $value ) && '{' === substr( ltrim( $value ), 0, 1 ) ) {
+			$tmp = json_decode( $value, true );
+			if ( is_array( $tmp ) ) {
+				$decoded = $tmp;
+			}
+		}
+
+		if ( ! is_array( $decoded ) || ! isset( $decoded['items'] ) || ! is_array( $decoded['items'] ) ) {
+			return [];
+		}
+
+		$items = [];
+		foreach ( $decoded['items'] as $row ) {
+			if ( is_array( $row ) && ! empty( $row['node_path'] ) && is_string( $row['node_path'] ) ) {
+				$items[] = $row;
+			}
+		}
+
+		return $items;
+	}
+
+	/**
+	 * @param mixed $value
+	 * @return array<int, array<string, mixed>>
+	 */
+	private static function extract_batch_items( $value ): array {
+		$decoded = null;
+		if ( is_array( $value ) ) {
+			$decoded = $value;
+		} elseif ( is_string( $value ) && '' !== trim( $value ) && '{' === substr( ltrim( $value ), 0, 1 ) ) {
+			$tmp = json_decode( $value, true );
+			if ( is_array( $tmp ) ) {
+				$decoded = $tmp;
+			}
+		}
+
+		if ( ! is_array( $decoded ) || ! isset( $decoded['items'] ) || ! is_array( $decoded['items'] ) ) {
+			return [];
+		}
+
+		$items = [];
+		foreach ( $decoded['items'] as $row ) {
+			if ( is_array( $row ) && ! empty( $row['widget_id'] ) && is_string( $row['widget_id'] ) ) {
+				$items[] = $row;
+			}
+		}
+
+		return $items;
 	}
 
 	/**

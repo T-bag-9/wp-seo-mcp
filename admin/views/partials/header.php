@@ -117,6 +117,9 @@ $cur_mode_human = $mode_labels_human[ $cur_exec_mode ] ?? $cur_exec_mode;
 	<a href="<?php echo esc_url( add_query_arg( 'tab', 'overview', $base_url ) ); ?>" class="nav-tab <?php echo 'overview' === $active_tab ? 'nav-tab-active' : ''; ?>">
 		نمای کلی
 	</a>
+	<a href="<?php echo esc_url( add_query_arg( 'tab', 'keywords', $base_url ) ); ?>" class="nav-tab <?php echo 'keywords' === $active_tab ? 'nav-tab-active' : ''; ?>">
+		تحقیق کلمات کلیدی
+	</a>
 	<a href="<?php echo esc_url( add_query_arg( 'tab', 'connect', $base_url ) ); ?>" class="nav-tab <?php echo 'connect' === $active_tab ? 'nav-tab-active' : ''; ?>">
 		اتصال هوش مصنوعی
 	</a>

@@ -56,11 +56,77 @@ class Client_Approval_Portal {
 	}
 
 	/**
+	 * Ensure the plugin is enabled, licensed (when enforcement is active), and optionally writable.
+	 *
+	 * @return true|WP_Error
+	 */
+	public function assert_portal_operational( bool $require_write = false ) {
+		$settings = \WP_SEO_MCP\get_settings();
+		if ( empty( $settings['enabled'] ) ) {
+			return new WP_Error(
+				'mcp_disabled',
+				'WP SEO MCP is currently disabled. Client approval portal is unavailable.',
+				[ 'status' => 503 ]
+			);
+		}
+
+		if ( class_exists( '\WP_SEO_MCP\Security\License_Manager' )
+			&& \WP_SEO_MCP\Security\License_Manager::is_enforcement_enabled()
+			&& ! \WP_SEO_MCP\Security\License_Manager::is_active()
+		) {
+			return new WP_Error(
+				'mcp_license_inactive',
+				'An active WP SEO MCP license is required to use the client approval portal.',
+				[ 'status' => 403 ]
+			);
+		}
+
+		if ( $require_write ) {
+			$mode = (string) ( $settings['execution_mode'] ?? 'read_only' );
+			if ( 'read_only' === $mode ) {
+				return new WP_Error(
+					'mcp_read_only_mode',
+					'Server is in read_only mode. Applying staged changes via the approval portal is blocked.',
+					[ 'status' => 403 ]
+				);
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Strip secret approval token and passwordless portal URL before returning to MCP clients
+	 * so AI agents cannot self-approve their own staged changes.
+	 *
+	 * @param array<string, mixed> $portal_res
+	 * @return array<string, mixed>
+	 */
+	public static function redact_for_mcp( array $portal_res ): array {
+		$safe = $portal_res;
+		unset( $safe['token'], $safe['portal_url'] );
+
+		$batch_id                 = (string) ( $safe['batch_id'] ?? '' );
+		$safe['delivery']         = 'wp_admin_only';
+		$safe['admin_review_url'] = function_exists( 'admin_url' )
+			? admin_url( 'admin.php?page=wp-seo-mcp&tab=activity&batch_id=' . rawurlencode( $batch_id ) )
+			: '';
+		$safe['security_notice']  = 'Approval token and passwordless portal URL are withheld from MCP responses to prevent AI self-approval. Review or share the link from wp-admin.';
+
+		return $safe;
+	}
+
+	/**
 	 * صدور لینک تایید بدون نیاز به ورود به wp-admin با امضای HMAC-SHA256 مقید به یک batch_id.
 	 *
 	 * @return array<string, mixed>|WP_Error
 	 */
 	public function create_approval_link( string $batch_id, int $ttl_hours = self::DEFAULT_TTL_HOURS, string $client_label = '' ) {
+		$op_check = $this->assert_portal_operational( true );
+		if ( is_wp_error( $op_check ) ) {
+			return $op_check;
+		}
+
 		$clean_batch = sanitize_key( trim( $batch_id ) );
 		if ( '' === $clean_batch ) {
 			return new WP_Error( 'mcp_missing_batch_id', 'batch_id is required to generate a client approval link.' );
@@ -133,7 +199,7 @@ class Client_Approval_Portal {
 		$portal_url = rtrim( home_url( '/wp-json/' . self::REST_NAMESPACE . self::ROUTE ), '/' )
 			. '?token=' . rawurlencode( $token ) . '&format=html';
 
-		return [
+		$result = [
 			'batch_id'      => $clean_batch,
 			'pending_count' => count( $pending ),
 			'token'         => $token,
@@ -143,6 +209,10 @@ class Client_Approval_Portal {
 			'ttl_hours'     => $ttl_hours,
 			'one_time_use'  => true,
 		];
+
+		do_action( 'wp_seo_mcp_approval_link_created', $result );
+
+		return $result;
 	}
 
 	/**
@@ -213,6 +283,13 @@ class Client_Approval_Portal {
 			return new WP_REST_Response( [ 'error' => $rl->get_error_code(), 'message' => $rl->get_error_message() ], 429 );
 		}
 
+		$op_check = $this->assert_portal_operational( false );
+		if ( is_wp_error( $op_check ) ) {
+			$err_data = $op_check->get_error_data();
+			$status   = is_array( $err_data ) && isset( $err_data['status'] ) ? (int) $err_data['status'] : 403;
+			return new WP_REST_Response( [ 'error' => $op_check->get_error_code(), 'message' => $op_check->get_error_message() ], $status, $this->get_portal_headers() );
+		}
+
 		$token = (string) $request->get_param( 'token' );
 		$ver   = $this->verify_token( $token );
 		if ( is_wp_error( $ver ) ) {
@@ -261,6 +338,13 @@ class Client_Approval_Portal {
 
 		if ( ! in_array( $decision, [ 'approve', 'reject' ], true ) ) {
 			return new WP_REST_Response( [ 'error' => 'mcp_invalid_decision', 'message' => 'decision must be approve or reject.' ], 400, $this->get_portal_headers() );
+		}
+
+		$op_check = $this->assert_portal_operational( 'approve' === $decision );
+		if ( is_wp_error( $op_check ) ) {
+			$err_data = $op_check->get_error_data();
+			$status   = is_array( $err_data ) && isset( $err_data['status'] ) ? (int) $err_data['status'] : 403;
+			return new WP_REST_Response( [ 'error' => $op_check->get_error_code(), 'message' => $op_check->get_error_message() ], $status, $this->get_portal_headers() );
 		}
 
 		// فاز ۱: اعتبارسنجی و Claim اتمیک توکن پیش از اجرای عملیات (pending -> claimed).

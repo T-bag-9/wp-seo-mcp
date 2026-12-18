@@ -6,10 +6,16 @@ namespace WP_SEO_MCP\Admin;
 use WP_SEO_MCP\Adapters\Native_Adapter;
 use WP_SEO_MCP\Adapters\SEO_Adapter_Interface;
 use WP_SEO_MCP\Integrations\AI_Crawler_Governance;
+use WP_SEO_MCP\Integrations\BYOK_Provider_Manager;
+use WP_SEO_MCP\Integrations\Competitor_Intelligence_Engine;
 use WP_SEO_MCP\Integrations\Content_Indexer;
+use WP_SEO_MCP\Integrations\DataForSEO_Provider;
 use WP_SEO_MCP\Integrations\GSC_Store;
 use WP_SEO_MCP\Integrations\Internal_Link_Engine;
+use WP_SEO_MCP\Integrations\Keyword_Intelligence_Engine;
+use WP_SEO_MCP\Integrations\Preflight_Analyzer;
 use WP_SEO_MCP\Integrations\Report_Generator;
+use WP_SEO_MCP\Integrations\Serper_Provider;
 use WP_SEO_MCP\Integrations\Webhook_Dispatcher;
 use WP_SEO_MCP\MCP\Tool_Registry;
 use WP_SEO_MCP\Security\Audit_Logger;
@@ -31,6 +37,8 @@ class Settings_Page {
 	private ?SEO_Adapter_Interface $adapter;
 	private ?Report_Generator $report_generator;
 	private ?Tool_Registry $registry = null;
+	private ?Keyword_Intelligence_Engine $kw_engine = null;
+	private ?BYOK_Provider_Manager $byok_manager = null;
 
 	/**
 	 * کلوژر بارگذاری تنبل Runtime تا در سایر صفحات پیشخوان و admin-ajax سربار صفر باشد.
@@ -73,9 +81,17 @@ class Settings_Page {
 		add_action( 'admin_post_wp_seo_mcp_complete_wizard', [ $this, 'handle_complete_wizard' ] );
 		add_action( 'admin_post_wp_seo_mcp_skip_wizard', [ $this, 'handle_skip_wizard' ] );
 		add_action( 'admin_post_wp_seo_mcp_save_crawler_policy', [ $this, 'handle_save_crawler_policy' ] );
+		add_action( 'admin_post_wp_seo_mcp_activate_license', [ $this, 'handle_activate_license' ] );
+		add_action( 'admin_post_wp_seo_mcp_recheck_license', [ $this, 'handle_recheck_license' ] );
+		add_action( 'admin_post_wp_seo_mcp_deactivate_license', [ $this, 'handle_deactivate_license' ] );
 		add_action( 'admin_post_wp_seo_mcp_register_webhook', [ $this, 'handle_register_webhook' ] );
 		add_action( 'admin_post_wp_seo_mcp_delete_webhook', [ $this, 'handle_delete_webhook' ] );
 		add_action( 'admin_post_wp_seo_mcp_ping_webhook', [ $this, 'handle_ping_webhook' ] );
+		add_action( 'admin_post_wp_seo_mcp_save_serper', [ $this, 'handle_save_serper' ] );
+		add_action( 'admin_post_wp_seo_mcp_delete_serper', [ $this, 'handle_delete_serper' ] );
+		add_action( 'admin_post_wp_seo_mcp_save_dataforseo', [ $this, 'handle_save_dataforseo' ] );
+		add_action( 'admin_post_wp_seo_mcp_delete_dataforseo', [ $this, 'handle_delete_dataforseo' ] );
+		add_action( 'admin_post_wp_seo_mcp_export_keywords', [ $this, 'handle_export_keywords' ] );
 	}
 
 	public function add_menu_page(): void {
@@ -107,7 +123,7 @@ class Settings_Page {
 		} elseif ( 'logs' === $raw_tab ) {
 			$active_tab    = 'activity';
 			$activity_view = 'history';
-		} elseif ( in_array( $raw_tab, [ 'overview', 'connect', 'activity', 'reports', 'settings' ], true ) ) {
+		} elseif ( in_array( $raw_tab, [ 'overview', 'keywords', 'connect', 'activity', 'reports', 'settings' ], true ) ) {
 			$active_tab = $raw_tab;
 		} else {
 			$active_tab = 'overview';
@@ -127,7 +143,7 @@ class Settings_Page {
 		$is_dev = ( 'developer' === $ui_mode );
 
 		$log_status = isset( $_GET['log_status'] ) ? sanitize_key( (string) wp_unslash( $_GET['log_status'] ) ) : '';
-		if ( ! in_array( $log_status, [ '', Audit_Logger::STATUS_APPLIED, Audit_Logger::STATUS_REVERTED, Audit_Logger::STATUS_REJECTED ], true ) ) {
+		if ( ! in_array( $log_status, [ '', Audit_Logger::STATUS_APPLIED, Audit_Logger::STATUS_APPLY_MISMATCH, Audit_Logger::STATUS_REVERTED, Audit_Logger::STATUS_REJECTED ], true ) ) {
 			$log_status = '';
 		}
 
@@ -152,6 +168,7 @@ class Settings_Page {
 
 		$users                 = [];
 		$public_types          = [];
+		$structural_types      = [];
 		$oauth_clients         = [];
 		$oauth_stats           = [];
 		$health_checks         = [];
@@ -198,8 +215,9 @@ class Settings_Page {
 					'fields'         => [ 'ID', 'user_login', 'display_name' ],
 				]
 			);
-			$public_types = get_post_types( [ 'public' => true ], 'objects' );
+			$public_types     = get_post_types( [ 'public' => true ], 'objects' );
 			unset( $public_types['attachment'] );
+			$structural_types = self::get_structural_opt_in_post_types( $public_types );
 
 			$this->ensure_crawler_loaded();
 			$crawler_policy = AI_Crawler_Governance::get_policy();
@@ -244,6 +262,7 @@ class Settings_Page {
 		$conflict_batch_id = isset( $_GET['mcp_conflict_batch_id'] ) ? sanitize_key( (string) wp_unslash( $_GET['mcp_conflict_batch_id'] ) ) : '';
 		$gsc_sync_status   = 'connect' === $active_tab ? ( new GSC_Store() )->get_sync_status() : [];
 		$report_branding   = 'reports' === $active_tab ? Report_Generator::get_branding() : [];
+		$kw_workspace      = 'keywords' === $active_tab ? $this->build_keywords_workspace_data() : [];
 
 		require WP_SEO_MCP_DIR . 'admin/views/settings-view.php';
 	}
@@ -290,10 +309,7 @@ class Settings_Page {
 		$raw_types     = isset( $_POST['allowed_post_types'] ) && is_array( $_POST['allowed_post_types'] )
 			? array_map( 'sanitize_key', wp_unslash( $_POST['allowed_post_types'] ) )
 			: [ 'post', 'page' ];
-		$allowed_types = array_values( array_unique( array_filter( $raw_types ) ) );
-		if ( empty( $allowed_types ) ) {
-			$allowed_types = [ 'post', 'page' ];
-		}
+		$allowed_types = self::filter_valid_post_types( $raw_types, [ 'post', 'page' ] );
 
 		$tool_profile = isset( $current['tool_profile'] ) && is_string( $current['tool_profile'] ) ? sanitize_key( $current['tool_profile'] ) : 'full';
 		if ( isset( $_POST['tool_profile'] ) ) {
@@ -317,6 +333,60 @@ class Settings_Page {
 
 		update_option( WP_SEO_MCP_OPTION_KEY, $current, false );
 		$this->redirect_back( 'overview', 'wizard_completed' );
+	}
+
+	/**
+	 * شناسایی پست‌تایپ‌های ساختاری شناخته‌شده قالب‌ها/گوتنبرگ (مانند cms_block وودمارت و wp_block)
+	 * که به‌طور پیش‌فرض عمومی نیستند، برای نمایش به‌صورت گزینه اختیاری (Opt-in) با هشدار در تنظیمات.
+	 *
+	 * @param array<string, object> $public_types
+	 * @return array<string, object>
+	 */
+	public static function get_structural_opt_in_post_types( array $public_types = [] ): array {
+		$known = [ 'cms_block', 'wp_block', 'woodmart_layout' ];
+		if ( function_exists( 'apply_filters' ) ) {
+			$filtered = apply_filters( 'wp_seo_mcp_structural_post_types', $known );
+			if ( is_array( $filtered ) ) {
+				$known = array_values( array_unique( array_filter( array_map( 'sanitize_key', $filtered ) ) ) );
+			}
+		}
+
+		$found = [];
+		foreach ( $known as $slug ) {
+			if ( isset( $public_types[ $slug ] ) ) {
+				continue;
+			}
+			if ( function_exists( 'get_post_type_object' ) ) {
+				$obj = get_post_type_object( $slug );
+				if ( is_object( $obj ) && ! empty( $obj->name ) ) {
+					$found[ $slug ] = $obj;
+				}
+			}
+		}
+
+		return $found;
+	}
+
+	/**
+	 * فیلتر کردن لیست پست‌تایپ‌های انتخاب‌شده فقط به پست‌تایپ‌های عمومی ثبت‌شده + پست‌تایپ‌های ساختاری Opt-in.
+	 *
+	 * @param string[] $raw_types
+	 * @param string[] $fallback
+	 * @return string[]
+	 */
+	public static function filter_valid_post_types( array $raw_types, array $fallback = [ 'post' ] ): array {
+		$clean = array_values( array_unique( array_filter( array_map( 'sanitize_key', $raw_types ) ) ) );
+		if ( function_exists( 'get_post_types' ) ) {
+			$public_types = get_post_types( [ 'public' => true ], 'objects' );
+			if ( is_array( $public_types ) && ! empty( $public_types ) ) {
+				unset( $public_types['attachment'] );
+				$structural_types = self::get_structural_opt_in_post_types( $public_types );
+				$valid_slugs      = array_merge( array_keys( $public_types ), array_keys( $structural_types ) );
+				$clean            = array_values( array_intersect( $clean, $valid_slugs ) );
+			}
+		}
+
+		return ! empty( $clean ) ? $clean : $fallback;
 	}
 
 	public function handle_skip_wizard(): void {
@@ -450,10 +520,7 @@ class Settings_Page {
 		$raw_types     = isset( $_POST['allowed_post_types'] ) && is_array( $_POST['allowed_post_types'] )
 			? array_map( 'sanitize_key', wp_unslash( $_POST['allowed_post_types'] ) )
 			: [ 'post', 'page' ];
-		$allowed_types = array_values( array_unique( array_filter( $raw_types ) ) );
-		if ( empty( $allowed_types ) ) {
-			$allowed_types = [ 'post' ];
-		}
+		$allowed_types = self::filter_valid_post_types( $raw_types, [ 'post' ] );
 
 		$form_scope = isset( $_POST['form_scope'] ) ? sanitize_key( (string) wp_unslash( $_POST['form_scope'] ) ) : 'developer';
 		$is_simple_submit = ( 'simple' === $form_scope );
@@ -502,6 +569,7 @@ class Settings_Page {
 			$enable_ai_bot_telemetry     = ! empty( $current['enable_ai_bot_telemetry'] );
 			$indexnow_enabled            = ! empty( $current['enable_indexnow'] );
 			$indexnow_key                = (string) ( $current['indexnow_key'] ?? '' );
+			$allowed_custom_meta_keys    = \WP_SEO_MCP\Tools\Tool_Site_Meta_Text::sanitize_meta_key_allowlist( $current['allowed_custom_meta_keys'] ?? [] );
 		} else {
 			$allow_private_posts         = ! empty( $_POST['allow_private_posts'] );
 			$protect_page_builders       = ! empty( $_POST['protect_page_builders'] );
@@ -515,6 +583,9 @@ class Settings_Page {
 			if ( $indexnow_enabled && '' === $indexnow_key ) {
 				$indexnow_key = \WP_SEO_MCP\Integrations\IndexNow_Client::generate_key();
 			}
+			$allowed_custom_meta_keys = \WP_SEO_MCP\Tools\Tool_Site_Meta_Text::sanitize_meta_key_allowlist(
+				isset( $_POST['allowed_custom_meta_keys'] ) ? (string) wp_unslash( $_POST['allowed_custom_meta_keys'] ) : []
+			);
 		}
 
 		$updated = [
@@ -539,6 +610,7 @@ class Settings_Page {
 			'indexnow_key'                => $indexnow_key,
 			'ui_mode'                     => isset( $current['ui_mode'] ) && 'developer' === $current['ui_mode'] ? 'developer' : 'simple',
 			'wizard_completed'            => ! empty( $current['wizard_completed'] ),
+			'allowed_custom_meta_keys'    => $allowed_custom_meta_keys,
 		];
 
 		update_option( WP_SEO_MCP_OPTION_KEY, $updated, false );
@@ -1192,5 +1264,376 @@ class Settings_Page {
 		if ( ! defined( 'WP_SEO_MCP_TEST_MODE' ) || ! WP_SEO_MCP_TEST_MODE ) {
 			exit;
 		}
+	}
+
+	public function handle_activate_license(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'Unauthorized', 'wp-seo-mcp' ) );
+		}
+		check_admin_referer( 'wp_seo_mcp_license_nonce' );
+		$this->ensure_runtime();
+
+		$raw_key = isset( $_POST['license_key'] ) ? trim( (string) wp_unslash( $_POST['license_key'] ) ) : '';
+		$res     = \WP_SEO_MCP\Security\License_Manager::activate( $raw_key );
+		if ( is_wp_error( $res ) ) {
+			$this->redirect_back( 'settings', '', $res->get_error_message() );
+			return;
+		}
+
+		$this->redirect_back( 'settings', 'لایسنس با موفقیت برای این دامنه فعال شد.' );
+	}
+
+	public function handle_recheck_license(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'Unauthorized', 'wp-seo-mcp' ) );
+		}
+		check_admin_referer( 'wp_seo_mcp_license_nonce' );
+		$this->ensure_runtime();
+
+		$res = \WP_SEO_MCP\Security\License_Manager::validate( true );
+		if ( is_wp_error( $res ) ) {
+			$this->redirect_back( 'settings', '', $res->get_error_message() );
+			return;
+		}
+
+		$this->redirect_back( 'settings', 'وضعیت لایسنس به‌روزرسانی شد: ' . \WP_SEO_MCP\Security\License_Manager::get_effective_status() );
+	}
+
+	public function handle_deactivate_license(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'Unauthorized', 'wp-seo-mcp' ) );
+		}
+		check_admin_referer( 'wp_seo_mcp_license_nonce' );
+		$this->ensure_runtime();
+
+		\WP_SEO_MCP\Security\License_Manager::deactivate();
+		$this->redirect_back( 'settings', 'لایسنس از این سایت غیرفعال و پاک‌سازی شد.' );
+	}
+
+	public function handle_save_serper(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'دسترسی غیرمجاز.' );
+		}
+		check_admin_referer( 'wp_seo_mcp_save_serper' );
+		$this->ensure_runtime();
+
+		$api_key   = isset( $_POST['serper_api_key'] ) ? trim( (string) wp_unslash( $_POST['serper_api_key'] ) ) : '';
+		$daily_cap = isset( $_POST['serper_daily_cap'] ) ? max( 1, min( 10000, absint( $_POST['serper_daily_cap'] ) ) ) : Serper_Provider::DEFAULT_DAILY_CAP;
+		$provider  = new Serper_Provider();
+		$res       = $provider->save_credentials( $api_key, [ 'daily_cap' => $daily_cap, 'enabled' => true ] );
+		if ( is_wp_error( $res ) ) {
+			$this->redirect_back( 'keywords', '', $res->get_error_message() );
+			return;
+		}
+		$this->redirect_back( 'keywords', 'serper_saved' );
+	}
+
+	public function handle_delete_serper(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'دسترسی غیرمجاز.' );
+		}
+		check_admin_referer( 'wp_seo_mcp_delete_serper' );
+		( new Serper_Provider() )->delete_credentials();
+		$this->redirect_back( 'keywords', 'serper_deleted' );
+	}
+
+	public function handle_save_dataforseo(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'دسترسی غیرمجاز.' );
+		}
+		check_admin_referer( 'wp_seo_mcp_save_dataforseo' );
+		$this->ensure_runtime();
+
+		$login    = isset( $_POST['df_login'] ) ? trim( (string) wp_unslash( $_POST['df_login'] ) ) : '';
+		$password = isset( $_POST['df_password'] ) ? trim( (string) wp_unslash( $_POST['df_password'] ) ) : '';
+		$provider = new DataForSEO_Provider();
+		$res      = $provider->save_credentials( $login, $password, [ 'enabled' => true ] );
+		if ( is_wp_error( $res ) ) {
+			$this->redirect_back( 'keywords', '', $res->get_error_message() );
+			return;
+		}
+		$this->redirect_back( 'keywords', 'dataforseo_saved' );
+	}
+
+	public function handle_delete_dataforseo(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'دسترسی غیرمجاز.' );
+		}
+		check_admin_referer( 'wp_seo_mcp_delete_dataforseo' );
+		( new DataForSEO_Provider() )->delete_credentials();
+		$this->redirect_back( 'keywords', 'dataforseo_deleted' );
+	}
+
+	public function handle_export_keywords(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'دسترسی غیرمجاز.' );
+		}
+		check_admin_referer( 'wp_seo_mcp_export_keywords' );
+		$this->ensure_runtime();
+
+		$format = isset( $_REQUEST['format'] ) ? sanitize_key( (string) wp_unslash( $_REQUEST['format'] ) ) : 'csv';
+		if ( ! in_array( $format, [ 'csv', 'json' ], true ) ) {
+			$format = 'csv';
+		}
+
+		$data = $this->build_keywords_workspace_data( true );
+		$rows = (array) ( $data['filtered_rows'] ?? [] );
+
+		if ( ! headers_sent() ) {
+			header( 'X-Robots-Tag: noindex, nofollow' );
+			header( 'Cache-Control: no-store, no-cache, must-revalidate, max-age=0' );
+			header( 'X-Content-Type-Options: nosniff' );
+			if ( 'json' === $format ) {
+				header( 'Content-Type: application/json; charset=utf-8' );
+				header( 'Content-Disposition: attachment; filename="wp-seo-mcp-keywords.json"' );
+			} else {
+				header( 'Content-Type: text/csv; charset=utf-8' );
+				header( 'Content-Disposition: attachment; filename="wp-seo-mcp-keywords.csv"' );
+			}
+		}
+
+		if ( 'json' === $format ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+			echo (string) wp_json_encode(
+				[
+					'mode'           => $data['mode'],
+					'filters'        => $data['filters'],
+					'total'          => count( $rows ),
+					'rows'           => $rows,
+					'cluster_packet' => $data['cluster_packet'],
+				],
+				JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT
+			);
+		} else {
+			$csv = "\xEF\xBB\xBF" . "Keyword,Intent,Funnel,PageType,MappingStatus,Action,OpportunityScore,Confidence,SERPResistance,Impressions,Position,TargetURL\n";
+			foreach ( $rows as $r ) {
+				$cells = [
+					(string) ( $r['keyword'] ?? '' ),
+					(string) ( $r['intent'] ?? '' ),
+					(string) ( $r['funnel_stage'] ?? '' ),
+					(string) ( $r['expected_page_type'] ?? '' ),
+					(string) ( $r['mapping_status'] ?? '' ),
+					(string) ( $r['recommended_action'] ?? '' ),
+					(string) ( $r['opportunity_score'] ?? '' ),
+					(string) ( $r['confidence'] ?? '' ),
+					isset( $r['serp_content_resistance'] ) && null !== $r['serp_content_resistance'] ? (string) $r['serp_content_resistance'] : '',
+					(string) ( $r['impressions'] ?? 0 ),
+					isset( $r['position'] ) && null !== $r['position'] ? (string) $r['position'] : '',
+					(string) ( $r['target_url'] ?? '' ),
+				];
+				$escaped = array_map(
+					static function ( string $val ): string {
+						if ( '' !== $val && in_array( $val[0], [ '=', '+', '-', '@', "\t", "\r" ], true ) ) {
+							$val = "'" . $val;
+						}
+						return '"' . str_replace( '"', '""', $val ) . '"';
+					},
+					$cells
+				);
+				$csv .= implode( ',', $escaped ) . "\n";
+			}
+			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+			echo $csv;
+		}
+
+		if ( ! defined( 'WP_SEO_MCP_TEST_MODE' ) || ! WP_SEO_MCP_TEST_MODE ) {
+			exit;
+		}
+	}
+
+	private function get_keyword_engine(): Keyword_Intelligence_Engine {
+		$this->ensure_runtime();
+		if ( null === $this->kw_engine ) {
+			$guard           = new Guard( new Auth(), $this->adapter );
+			$indexer         = new Content_Indexer( $guard, $this->adapter );
+			$gsc_store       = new GSC_Store();
+			$preflight       = new Preflight_Analyzer( $this->adapter, $guard, $indexer, $gsc_store );
+			$comp_engine     = new Competitor_Intelligence_Engine( $guard, $this->adapter );
+			$this->kw_engine = new Keyword_Intelligence_Engine( $gsc_store, $indexer, $this->adapter, $preflight, $comp_engine );
+		}
+		return $this->kw_engine;
+	}
+
+	private function get_byok_manager(): BYOK_Provider_Manager {
+		if ( null === $this->byok_manager ) {
+			$this->byok_manager = new BYOK_Provider_Manager();
+			$this->byok_manager->register_provider( new Serper_Provider() );
+			$this->byok_manager->register_provider( new DataForSEO_Provider() );
+		}
+		return $this->byok_manager;
+	}
+
+	/**
+	 * Build Keyword Research Workspace state via service layer (zero duplicated SEO logic).
+	 *
+	 * @return array<string, mixed>
+	 */
+	private function build_keywords_workspace_data( bool $from_request = false ): array {
+		$src = $from_request ? $_REQUEST : $_GET;
+
+		$mode = isset( $src['kw_mode'] ) ? sanitize_key( (string) wp_unslash( $src['kw_mode'] ) ) : 'mine_gsc_gaps';
+		if ( ! in_array( $mode, [ 'mine_gsc_gaps', 'quick_wins', 'expand_seed', 'analyze_cluster' ], true ) ) {
+			$mode = 'mine_gsc_gaps';
+		}
+
+		$seed          = isset( $src['kw_seed'] ) ? trim( sanitize_text_field( (string) wp_unslash( $src['kw_seed'] ) ) ) : '';
+		$intent_filter = isset( $src['kw_intent'] ) ? sanitize_key( (string) wp_unslash( $src['kw_intent'] ) ) : '';
+		$funnel_filter = isset( $src['kw_funnel'] ) ? sanitize_key( (string) wp_unslash( $src['kw_funnel'] ) ) : '';
+		$action_filter = isset( $src['kw_action'] ) ? sanitize_key( (string) wp_unslash( $src['kw_action'] ) ) : '';
+		$batch_id      = isset( $src['impact_batch_id'] ) ? sanitize_key( (string) wp_unslash( $src['impact_batch_id'] ) ) : '';
+		$impact_days   = isset( $src['impact_days'] ) ? max( 7, min( 60, absint( $src['impact_days'] ) ) ) : 30;
+
+		$engine         = $this->get_keyword_engine();
+		$byok_manager   = $this->get_byok_manager();
+		$raw_result     = null;
+		$cluster_packet = null;
+		$rows           = [];
+		$error_message  = '';
+
+		if ( 'mine_gsc_gaps' === $mode ) {
+			$raw_result = $engine->mine_gsc_gaps( [ 'days' => 28, 'min_impressions' => 10, 'limit' => 50 ] );
+		} elseif ( 'quick_wins' === $mode ) {
+			$raw_result = $engine->quick_wins( [ 'days' => 28, 'min_impressions' => 10, 'limit' => 50 ] );
+		} elseif ( 'expand_seed' === $mode && '' !== $seed ) {
+			$raw_result = $engine->expand_seed( [ 'seed' => $seed, 'mode' => 'modifiers' ] );
+		} elseif ( 'analyze_cluster' === $mode && '' !== $seed ) {
+			$serp_data = null;
+			$serp_prov = $byok_manager->get_provider_for_capability( 'serp' );
+			if ( null !== $serp_prov ) {
+				$lang     = preg_match( '/\p{Arabic}/u', $seed ) ? 'fa' : 'en';
+				$serp_res = $serp_prov->get_serp_overview( $seed, $lang, 'fa' === $lang ? 2364 : 2840 );
+				if ( ! is_wp_error( $serp_res ) && is_array( $serp_res ) ) {
+					$serp_data = $serp_res;
+				}
+			}
+			$raw_result     = $engine->analyze_cluster( [ 'keyword' => $seed, 'serp_data' => $serp_data ] );
+			$cluster_packet = is_array( $raw_result ) ? $raw_result : null;
+		}
+
+		if ( is_wp_error( $raw_result ) ) {
+			$error_message = $raw_result->get_error_message();
+		} elseif ( is_array( $raw_result ) ) {
+			if ( 'quick_wins' === $mode ) {
+				foreach ( (array) ( $raw_result['opportunities'] ?? [] ) as $op ) {
+					$rows[] = [
+						'keyword'                 => (string) ( $op['keyword'] ?? '' ),
+						'intent'                  => (string) ( $op['intent'] ?? '' ),
+						'funnel_stage'            => (string) ( $op['funnel_stage'] ?? '' ),
+						'expected_page_type'      => (string) ( $op['expected_page_type'] ?? '' ),
+						'mapping_status'          => (string) ( $op['mapping_status'] ?? '' ),
+						'recommended_action'      => (string) ( $op['recommended_action'] ?? 'optimize_existing' ),
+						'opportunity_score'       => (int) ( $op['opportunity_score'] ?? 0 ),
+						'confidence'              => (string) ( $op['confidence'] ?? 'low' ),
+						'serp_content_resistance' => $op['serp_content_resistance'] ?? null,
+						'impressions'             => (int) ( $op['impressions'] ?? 0 ),
+						'position'                => $op['position'] ?? null,
+						'target_url'              => (string) ( $op['url'] ?? '' ),
+						'evidence'                => (array) ( $op['evidence'] ?? [] ),
+						'intent_mismatch'         => ! empty( $op['woo_signals']['intent_mismatch'] ),
+					];
+				}
+			} elseif ( 'analyze_cluster' === $mode && null !== $cluster_packet ) {
+				$rows[] = [
+					'keyword'                 => (string) ( $cluster_packet['keyword_profile']['raw'] ?? $seed ),
+					'intent'                  => (string) ( $cluster_packet['keyword_profile']['intent'] ?? '' ),
+					'funnel_stage'            => (string) ( $cluster_packet['keyword_profile']['funnel_stage'] ?? '' ),
+					'expected_page_type'      => (string) ( $cluster_packet['keyword_profile']['expected_page_type'] ?? '' ),
+					'mapping_status'          => (string) ( $cluster_packet['site_strategy']['mapping_status'] ?? '' ),
+					'recommended_action'      => (string) ( $cluster_packet['site_strategy']['recommended_action'] ?? '' ),
+					'opportunity_score'       => (int) ( $cluster_packet['scoring']['opportunity_score'] ?? 0 ),
+					'confidence'              => (string) ( $cluster_packet['scoring']['confidence'] ?? '' ),
+					'serp_content_resistance' => $cluster_packet['scoring']['serp_content_resistance'] ?? null,
+					'impressions'             => (int) ( $cluster_packet['site_strategy']['gsc_metrics']['impressions'] ?? 0 ),
+					'position'                => $cluster_packet['site_strategy']['gsc_metrics']['position'] ?? null,
+					'target_url'              => (string) ( $cluster_packet['site_strategy']['target_page']['url_path'] ?? '' ),
+					'evidence'                => (array) ( $cluster_packet['scoring']['evidence'] ?? [] ),
+					'intent_mismatch'         => ! empty( $cluster_packet['site_strategy']['intent_mismatch'] ),
+				];
+			} else {
+				foreach ( (array) ( $raw_result['clusters'] ?? [] ) as $cl ) {
+					$rows[] = [
+						'keyword'                 => (string) ( $cl['pillar_keyword'] ?? '' ),
+						'intent'                  => (string) ( $cl['intent'] ?? '' ),
+						'funnel_stage'            => (string) ( $cl['funnel_stage'] ?? '' ),
+						'expected_page_type'      => (string) ( $cl['expected_page_type'] ?? '' ),
+						'mapping_status'          => (string) ( $cl['mapping_status'] ?? '' ),
+						'recommended_action'      => (string) ( $cl['recommended_action'] ?? $cl['action'] ?? '' ),
+						'opportunity_score'       => (int) ( $cl['opportunity_score'] ?? 0 ),
+						'confidence'              => (string) ( $cl['score_confidence'] ?? $cl['confidence'] ?? '' ),
+						'serp_content_resistance' => $cl['serp_content_resistance'] ?? null,
+						'impressions'             => (int) ( $cl['impressions'] ?? ( $cl['gsc_metrics']['impressions'] ?? 0 ) ),
+						'position'                => $cl['position'] ?? ( $cl['gsc_metrics']['position'] ?? null ),
+						'target_url'              => (string) ( $cl['target_url'] ?? ( $cl['matched_posts'][0]['url_path'] ?? '' ) ),
+						'evidence'                => (array) ( $cl['evidence'] ?? [] ),
+						'intent_mismatch'         => ! empty( $cl['intent_mismatch'] ) || ! empty( $cl['woo_signals']['intent_mismatch'] ),
+					];
+				}
+			}
+		}
+
+		$filtered_rows = array_values(
+			array_filter(
+				$rows,
+				static function ( array $r ) use ( $intent_filter, $funnel_filter, $action_filter ): bool {
+					if ( '' !== $intent_filter && (string) ( $r['intent'] ?? '' ) !== $intent_filter ) {
+						return false;
+					}
+					if ( '' !== $funnel_filter && (string) ( $r['funnel_stage'] ?? '' ) !== $funnel_filter ) {
+						return false;
+					}
+					if ( '' !== $action_filter && (string) ( $r['recommended_action'] ?? '' ) !== $action_filter ) {
+						return false;
+					}
+					return true;
+				}
+			)
+		);
+
+		$recent_batches = [];
+		if ( null !== $this->logger ) {
+			foreach ( $this->logger->get_logs( 50, Audit_Logger::STATUS_APPLIED ) as $log_row ) {
+				$bid = (string) ( $log_row['batch_id'] ?? '' );
+				if ( '' !== $bid && ! isset( $recent_batches[ $bid ] ) ) {
+					$recent_batches[ $bid ] = [
+						'batch_id'   => $bid,
+						'created_at' => (string) ( $log_row['created_at'] ?? '' ),
+					];
+				}
+			}
+		}
+
+		$impact_report = null;
+		if ( '' !== $batch_id ) {
+			$rep = $this->get_report_generator()->generate(
+				'measure_batch_impact',
+				'json',
+				[
+					'batch_id' => $batch_id,
+					'days'     => $impact_days,
+				]
+			);
+			if ( ! is_wp_error( $rep ) && is_array( $rep ) ) {
+				$impact_report = $rep;
+			}
+		}
+
+		return [
+			'mode'           => $mode,
+			'seed'           => $seed,
+			'filters'        => [
+				'intent' => $intent_filter,
+				'funnel' => $funnel_filter,
+				'action' => $action_filter,
+			],
+			'rows'           => $rows,
+			'filtered_rows'  => $filtered_rows,
+			'cluster_packet' => $cluster_packet,
+			'error_message'  => $error_message,
+			'byok_statuses'  => $byok_manager->get_all_statuses(),
+			'recent_batches' => array_values( $recent_batches ),
+			'impact_batch'   => $batch_id,
+			'impact_days'    => $impact_days,
+			'impact_report'  => $impact_report,
+		];
 	}
 }

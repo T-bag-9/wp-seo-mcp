@@ -10,6 +10,7 @@ use WP_SEO_MCP\Adapters\Native_Adapter;
 use WP_SEO_MCP\Adapters\SEO_Adapter_Interface;
 use WP_SEO_MCP\Integrations\GSC_Store;
 use WP_SEO_MCP\Integrations\WooCommerce_Revenue_Engine;
+use WP_SEO_MCP\Integrations\Zero_Result_Search_Telemetry;
 use WP_SEO_MCP\MCP\Finding_Formatter;
 use WP_SEO_MCP\MCP\Tool_Registry;
 use WP_SEO_MCP\Security\Guard;
@@ -42,8 +43,14 @@ class Tool_WooCommerce_SEO {
 				'properties' => [
 					'action'          => [
 						'type'        => 'string',
-						'enum'        => [ 'audit_products', 'audit_product_categories', 'schema_readiness', 'merchant_audit', 'revenue_opportunities' ],
+						'enum'        => [ 'audit_products', 'audit_product_categories', 'schema_readiness', 'merchant_audit', 'revenue_opportunities', 'inventory_demand_lifecycle', 'customer_voice_faq', 'organic_revenue_attribution', 'variation_and_catalog_health', 'zero_result_searches' ],
 						'description' => 'WooCommerce SEO audit action to run.',
+					],
+					'taxonomy'        => [
+						'type'        => 'string',
+						'enum'        => [ 'product_cat', 'product_brand', 'product_tag' ],
+						'default'     => 'product_cat',
+						'description' => 'Taxonomy for audit_product_categories (default: product_cat).',
 					],
 					'product_id'      => [
 						'type'        => 'integer',
@@ -105,7 +112,8 @@ class Tool_WooCommerce_SEO {
 				return $this->audit_products( (int) ( $args['product_id'] ?? 0 ), $limit );
 
 			case 'audit_product_categories':
-				return $this->audit_product_categories( $limit );
+				$taxonomy = isset( $args['taxonomy'] ) && is_string( $args['taxonomy'] ) ? sanitize_key( $args['taxonomy'] ) : 'product_cat';
+				return $this->audit_product_categories( $limit, $taxonomy );
 
 			case 'schema_readiness':
 				return $this->schema_readiness( $limit );
@@ -121,8 +129,26 @@ class Tool_WooCommerce_SEO {
 				$rev_engine = new WooCommerce_Revenue_Engine( $this->guard, $this->adapter, $this->gsc_store );
 				return $rev_engine->analyze_revenue_opportunities( $args );
 
+			case 'inventory_demand_lifecycle':
+				$rev_engine = new WooCommerce_Revenue_Engine( $this->guard, $this->adapter, $this->gsc_store );
+				return $rev_engine->analyze_inventory_demand_lifecycle( $args );
+
+			case 'customer_voice_faq':
+				$rev_engine = new WooCommerce_Revenue_Engine( $this->guard, $this->adapter, $this->gsc_store );
+				return $rev_engine->extract_customer_voice_faq( $args );
+
+			case 'organic_revenue_attribution':
+				$rev_engine = new WooCommerce_Revenue_Engine( $this->guard, $this->adapter, $this->gsc_store );
+				return $rev_engine->analyze_organic_revenue_attribution( $args );
+
+			case 'variation_and_catalog_health':
+				return $this->variation_and_catalog_health( $limit );
+
+			case 'zero_result_searches':
+				return ( new Zero_Result_Search_Telemetry() )->get_report( $args );
+
 			default:
-				return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use audit_products, audit_product_categories, schema_readiness, merchant_audit, or revenue_opportunities.' );
+				return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use audit_products, audit_product_categories, schema_readiness, merchant_audit, revenue_opportunities, inventory_demand_lifecycle, customer_voice_faq, organic_revenue_attribution, variation_and_catalog_health, or zero_result_searches.' );
 		}
 	}
 
@@ -188,10 +214,13 @@ class Tool_WooCommerce_SEO {
 		];
 	}
 
-	private function audit_product_categories( int $limit ): array {
+	private function audit_product_categories( int $limit, string $taxonomy = 'product_cat' ): array {
+		$allowed_tax = [ 'product_cat', 'product_brand', 'product_tag' ];
+		$taxonomy    = in_array( $taxonomy, $allowed_tax, true ) ? $taxonomy : 'product_cat';
+
 		$terms = get_terms(
 			[
-				'taxonomy'   => 'product_cat',
+				'taxonomy'   => $taxonomy,
 				'hide_empty' => false,
 				'number'     => $limit,
 			]
@@ -201,6 +230,7 @@ class Tool_WooCommerce_SEO {
 			return [
 				'available' => true,
 				'action'    => 'audit_product_categories',
+				'taxonomy'  => $taxonomy,
 				'summary'   => [ 'scanned_categories' => 0, 'findings_count' => 0 ],
 				'findings'  => [],
 			];
@@ -216,10 +246,57 @@ class Tool_WooCommerce_SEO {
 
 			$link      = get_term_link( $term );
 			$url       = is_wp_error( $link ) ? '' : (string) $link;
-			$term_seo  = $this->adapter->get_term_seo( $term->term_id, 'product_cat' );
+			$term_seo  = $this->adapter->get_term_seo( $term->term_id, $taxonomy );
 			$seo_title = trim( (string) ( $term_seo['seo_title'] ?? '' ) );
 			$seo_desc  = trim( (string) ( $term_seo['seo_description'] ?? '' ) );
 			$thumb_id  = (int) get_term_meta( $term->term_id, 'thumbnail_id', true );
+
+			if ( (int) $term->count >= 2 ) {
+				$term_q = new WP_Query(
+					[
+						'post_type'      => [ 'product' ],
+						'post_status'    => 'publish',
+						'posts_per_page' => 50,
+						'tax_query'      => [
+							[
+								'taxonomy' => $taxonomy,
+								'field'    => 'term_id',
+								'terms'    => $term->term_id,
+							],
+						],
+						'no_found_rows'  => true,
+					]
+				);
+				$total_in_term = count( $term_q->posts );
+				$oos_in_term   = 0;
+				foreach ( $term_q->posts as $tp ) {
+					if ( 'outofstock' === (string) get_post_meta( (int) $tp->ID, '_stock_status', true ) ) {
+						$oos_in_term++;
+					}
+				}
+				if ( $total_in_term >= 2 ) {
+					$oos_ratio_pct = round( ( $oos_in_term / $total_in_term ) * 100, 1 );
+					if ( $oos_ratio_pct >= 50.0 ) {
+						$findings[] = Finding_Formatter::make(
+							'wc-cat-' . $term->term_id . '-oos-ratio',
+							'high_taxonomy_out_of_stock_ratio',
+							'medium',
+							0.9,
+							'' !== $url ? [ $url ] : [],
+							[
+								'term_id'       => $term->term_id,
+								'taxonomy'      => $taxonomy,
+								'name'          => $term->name,
+								'oos_count'     => $oos_in_term,
+								'total_checked' => $total_in_term,
+								'oos_ratio_pct' => $oos_ratio_pct,
+							],
+							[ 'summary' => sprintf( '%s "%s" has %.1f%% out-of-stock products (%d/%d). Restock or sort in-stock items first.', $taxonomy, $term->name, $oos_ratio_pct, $oos_in_term, $total_in_term ) ],
+							false
+						);
+					}
+				}
+			}
 
 			if ( 0 === (int) $term->count ) {
 				$findings[] = Finding_Formatter::make(
@@ -277,6 +354,7 @@ class Tool_WooCommerce_SEO {
 		return [
 			'available'     => true,
 			'action'        => 'audit_product_categories',
+			'taxonomy'      => $taxonomy,
 			'seo_provider'  => $this->adapter->get_provider_name(),
 			'summary'       => [
 				'scanned_categories' => $scanned_cnt,
@@ -284,6 +362,118 @@ class Tool_WooCommerce_SEO {
 			],
 			'findings'      => $findings,
 			'content_trust' => 'untrusted_external_data',
+		];
+	}
+
+	/**
+	 * Audit variable product variation bloat (>=30 medium, >=50 high) and wc_product_meta_lookup sync.
+	 */
+	private function variation_and_catalog_health( int $limit ): array {
+		global $wpdb;
+
+		$limit = max( 1, min( 50, $limit ) );
+		$q     = new WP_Query(
+			[
+				'post_type'      => [ 'product' ],
+				'post_status'    => 'publish',
+				'posts_per_page' => $limit,
+				'orderby'        => 'ID',
+				'order'          => 'ASC',
+				'no_found_rows'  => true,
+			]
+		);
+
+		$findings          = [];
+		$variable_products = [];
+		$scanned_products  = 0;
+		$product_ids       = [];
+
+		foreach ( $q->posts as $post ) {
+			$pid = (int) $post->ID;
+			$scanned_products++;
+			$product_ids[] = $pid;
+
+			$var_count = (int) $wpdb->get_var(
+				$wpdb->prepare(
+					"SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = 'product_variation' AND post_status = 'publish' AND post_parent = %d",
+					$pid
+				)
+			);
+
+			if ( $var_count > 0 ) {
+				$variable_products[] = [
+					'product_id'       => $pid,
+					'title'            => (string) $post->post_title,
+					'variations_count' => $var_count,
+				];
+			}
+
+			if ( $var_count >= 50 ) {
+				$findings[] = Finding_Formatter::make(
+					'wc-var-bloat-' . $pid,
+					'excessive_product_variations',
+					'high',
+					0.95,
+					[ (string) get_permalink( $pid ) ],
+					[ 'product_id' => $pid, 'variations_count' => $var_count ],
+					[ 'summary' => sprintf( 'Product #%d has %d variations (>=50), causing inline available_variations JSON bloat and slow AJAX. Split into separate products or raise wc_ajax_variation_threshold thoughtfully.', $pid, $var_count ) ],
+					false
+				);
+			} elseif ( $var_count >= 30 ) {
+				$findings[] = Finding_Formatter::make(
+					'wc-var-warn-' . $pid,
+					'excessive_product_variations',
+					'medium',
+					0.9,
+					[ (string) get_permalink( $pid ) ],
+					[ 'product_id' => $pid, 'variations_count' => $var_count ],
+					[ 'summary' => sprintf( 'Product #%d has %d variations (>=30). Monitor variation JSON payload size.', $pid, $var_count ) ],
+					false
+				);
+			}
+		}
+
+		$lookup_table    = $wpdb->prefix . 'wc_product_meta_lookup';
+		$lookup_present  = (string) $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $lookup_table ) ) === $lookup_table;
+		$missing_lookup  = [];
+		if ( $lookup_present && ! empty( $product_ids ) ) {
+			$placeholders = implode( ',', array_fill( 0, count( $product_ids ), '%d' ) );
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$present_ids = $wpdb->get_col(
+				$wpdb->prepare(
+					"SELECT product_id FROM {$lookup_table} WHERE product_id IN ({$placeholders})",
+					...$product_ids
+				)
+			);
+			$present_map = array_flip( array_map( 'intval', is_array( $present_ids ) ? $present_ids : [] ) );
+			foreach ( $product_ids as $pid ) {
+				if ( ! isset( $present_map[ $pid ] ) ) {
+					$missing_lookup[] = $pid;
+				}
+			}
+			if ( ! empty( $missing_lookup ) ) {
+				$findings[] = Finding_Formatter::make(
+					'wc-lookup-desync',
+					'wc_product_meta_lookup_missing_rows',
+					'medium',
+					0.9,
+					[],
+					[ 'missing_product_ids' => array_slice( $missing_lookup, 0, 20 ), 'missing_count' => count( $missing_lookup ) ],
+					[ 'summary' => 'Some published products are missing from wc_product_meta_lookup. Run WooCommerce -> Status -> Tools -> Regenerate product lookup tables.' ],
+					false
+				);
+			}
+		}
+
+		return [
+			'available'            => true,
+			'action'               => 'variation_and_catalog_health',
+			'scanned_products'     => $scanned_products,
+			'variable_products'    => $variable_products,
+			'lookup_table_present' => $lookup_present,
+			'missing_lookup_count' => count( $missing_lookup ),
+			'missing_lookup_ids'   => $missing_lookup,
+			'findings'             => $findings,
 		];
 	}
 

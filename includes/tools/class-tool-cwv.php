@@ -5,8 +5,10 @@ namespace WP_SEO_MCP\Tools;
 
 use WP_Error;
 use WP_SEO_MCP\Helpers\Path_Normalizer;
+use WP_SEO_MCP\Integrations\Snapshot_Store;
 use WP_SEO_MCP\MCP\Tool_Registry;
 use WP_SEO_MCP\Security\Guard;
+use WP_SEO_MCP\Security\Secret_Vault;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -14,17 +16,106 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Tool_CWV {
 
-	private const PSI_ENDPOINT      = 'https://www.googleapis.com/pagespeedonline/v5/runPagespeed';
-	private const CACHE_TTL         = 86400; // 24 hours
-	private const HEAVY_IMAGE_BYTES = 307200; // 300 KB
-	public const HISTORY_OPTION_KEY = 'wp_seo_mcp_cwv_history';
+	private const PSI_ENDPOINT          = 'https://www.googleapis.com/pagespeedonline/v5/runPagespeed';
+	private const CRUX_ENDPOINT         = 'https://chromeuxreport.googleapis.com/v1/records:queryRecord';
+	private const CACHE_TTL             = 86400; // 24 hours
+	private const HEAVY_IMAGE_BYTES     = 307200; // 300 KB
+	public const PSI_TIMEOUT_SEC        = 8;
+	public const PSI_OPTION_KEY         = 'wp_seo_mcp_byok_psi';
+	public const PSI_VAULT_CONTEXT      = 'byok-psi-v1';
+	public const HISTORY_OPTION_KEY     = 'wp_seo_mcp_cwv_history';
 	private const MAX_SNAPSHOTS_PER_KEY = 30;
 	private const MAX_TRACKED_KEYS      = 100;
 
 	private Guard $guard;
+	private Snapshot_Store $snapshots;
 
-	public function __construct( Guard $guard ) {
-		$this->guard = $guard;
+	public function __construct( Guard $guard, ?Snapshot_Store $snapshots = null ) {
+		$this->guard     = $guard;
+		$this->snapshots = $snapshots ?? new Snapshot_Store();
+	}
+
+	/**
+	 * Encrypt and save a Google PageSpeed Insights API key in Secret_Vault.
+	 *
+	 * @return array<string, mixed>|WP_Error
+	 */
+	public static function save_api_key( string $api_key ) {
+		$clean = trim( $api_key );
+		if ( '' === $clean ) {
+			return new WP_Error( 'mcp_invalid_credentials', 'PageSpeed Insights API key cannot be empty.' );
+		}
+
+		$payload  = (string) wp_json_encode( [ 'api_key' => $clean ] );
+		$envelope = Secret_Vault::encrypt( $payload, self::PSI_VAULT_CONTEXT );
+		if ( is_wp_error( $envelope ) ) {
+			return $envelope;
+		}
+
+		update_option(
+			self::PSI_OPTION_KEY,
+			[
+				'envelope'   => $envelope,
+				'updated_at' => gmdate( 'c' ),
+			],
+			false
+		);
+
+		return self::get_api_key_status();
+	}
+
+	public static function delete_api_key(): void {
+		delete_option( self::PSI_OPTION_KEY );
+	}
+
+	/**
+	 * @return array{configured: bool, source: string, salt_mismatch: bool}
+	 */
+	public static function get_api_key_status(): array {
+		$opt = get_option( self::PSI_OPTION_KEY, [] );
+		if ( is_array( $opt ) && ! empty( $opt['envelope'] ) && is_array( $opt['envelope'] ) ) {
+			return [
+				'configured'    => true,
+				'source'        => 'secret_vault',
+				'salt_mismatch' => Secret_Vault::has_salt_mismatch( $opt['envelope'], self::PSI_VAULT_CONTEXT ),
+			];
+		}
+
+		if ( defined( 'WP_SEO_MCP_PSI_API_KEY' ) && '' !== trim( (string) WP_SEO_MCP_PSI_API_KEY ) ) {
+			return [
+				'configured'    => true,
+				'source'        => 'wp_config_constant',
+				'salt_mismatch' => false,
+			];
+		}
+
+		return [
+			'configured'    => false,
+			'source'        => 'none',
+			'salt_mismatch' => false,
+		];
+	}
+
+	/**
+	 * Resolve PSI API key from Secret_Vault first, with backward-compatible fallback to WP_SEO_MCP_PSI_API_KEY.
+	 */
+	public static function resolve_api_key(): string {
+		$opt = get_option( self::PSI_OPTION_KEY, [] );
+		if ( is_array( $opt ) && ! empty( $opt['envelope'] ) && is_array( $opt['envelope'] ) ) {
+			$plain = Secret_Vault::decrypt( $opt['envelope'], self::PSI_VAULT_CONTEXT );
+			if ( is_string( $plain ) && '' !== $plain ) {
+				$decoded = json_decode( $plain, true );
+				if ( is_array( $decoded ) && ! empty( $decoded['api_key'] ) && is_string( $decoded['api_key'] ) ) {
+					return trim( $decoded['api_key'] );
+				}
+			}
+		}
+
+		if ( defined( 'WP_SEO_MCP_PSI_API_KEY' ) && '' !== trim( (string) WP_SEO_MCP_PSI_API_KEY ) ) {
+			return trim( (string) WP_SEO_MCP_PSI_API_KEY );
+		}
+
+		return '';
 	}
 
 	public function register( Tool_Registry $registry ): void {
@@ -37,7 +128,7 @@ class Tool_CWV {
 				'properties' => [
 					'action'        => [
 						'type'        => 'string',
-						'enum'        => [ 'get_page_vitals', 'get_vitals_history', 'compare_with_elementor_weight' ],
+						'enum'        => [ 'get_page_vitals', 'get_crux_field_data', 'get_vitals_history', 'compare_with_elementor_weight' ],
 						'description' => 'Operation to perform.',
 					],
 					'post_id'       => [
@@ -85,6 +176,10 @@ class Tool_CWV {
 			return $this->get_page_vitals( $args, $strategy );
 		}
 
+		if ( 'get_crux_field_data' === $action ) {
+			return $this->get_crux_field_data( $args, $strategy );
+		}
+
 		if ( 'get_vitals_history' === $action ) {
 			return $this->get_vitals_history( $args, $strategy );
 		}
@@ -93,7 +188,137 @@ class Tool_CWV {
 			return $this->compare_with_elementor_weight( (int) ( $args['post_id'] ?? 0 ), $strategy, ! empty( $args['force_refresh'] ) );
 		}
 
-		return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use get_page_vitals, get_vitals_history, or compare_with_elementor_weight.' );
+		return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use get_page_vitals, get_crux_field_data, get_vitals_history, or compare_with_elementor_weight.' );
+	}
+
+	/**
+	 * Direct Chrome UX Report (CrUX) API query for fast real-user 28-day p75 field metrics.
+	 *
+	 * @param array<string, mixed> $args
+	 * @return array<string, mixed>|WP_Error
+	 */
+	public function get_crux_field_data( array $args, string $strategy = 'mobile' ) {
+		$post_id       = max( 0, (int) ( $args['post_id'] ?? 0 ) );
+		$force_refresh = ! empty( $args['force_refresh'] );
+
+		if ( $post_id > 0 ) {
+			$post = $this->guard->validate_post_access( $post_id, false );
+			if ( is_wp_error( $post ) ) {
+				return $post;
+			}
+			$url = (string) get_permalink( $post_id );
+		} else {
+			$raw_url = isset( $args['url'] ) && is_string( $args['url'] ) ? trim( $args['url'] ) : home_url( '/' );
+			if ( ! Path_Normalizer::is_same_site_internal_url( $raw_url ) ) {
+				return new WP_Error( 'mcp_ssrf_blocked', 'Only same-site URLs are permitted for get_crux_field_data.' );
+			}
+			$url = $raw_url;
+		}
+
+		$cache_key = 'wp_seo_mcp_crux_' . md5( $url . '|' . $strategy );
+		if ( ! $force_refresh && function_exists( 'get_transient' ) ) {
+			$cached = get_transient( $cache_key );
+			if ( is_array( $cached ) ) {
+				$cached['cached'] = true;
+				return $cached;
+			}
+		}
+
+		$api_key = self::resolve_api_key();
+		if ( '' === $api_key ) {
+			return new WP_Error(
+				'crux_api_key_required',
+				'A Google PSI/CrUX API key is required for direct CrUX queries. Configure one in Secret_Vault or define WP_SEO_MCP_PSI_API_KEY.'
+			);
+		}
+
+		$form_factor = 'desktop' === $strategy ? 'DESKTOP' : 'PHONE';
+		$endpoint    = self::CRUX_ENDPOINT . '?key=' . rawurlencode( $api_key );
+
+		$request = static function ( array $body ) use ( $endpoint ) {
+			return wp_remote_post(
+				$endpoint,
+				[
+					'timeout' => 5,
+					'headers' => [ 'Content-Type' => 'application/json' ],
+					'body'    => (string) wp_json_encode( $body ),
+				]
+			);
+		};
+
+		$field_scope = 'url';
+		$res         = $request( [ 'url' => $url, 'formFactor' => $form_factor ] );
+		if ( is_wp_error( $res ) ) {
+			return new WP_Error( 'crux_request_failed', 'CrUX API request failed: ' . $res->get_error_message() );
+		}
+
+		$code = (int) wp_remote_retrieve_response_code( $res );
+		if ( 404 === $code ) {
+			$scheme      = (string) ( wp_parse_url( $url, PHP_URL_SCHEME ) ?: 'https' );
+			$host        = (string) wp_parse_url( $url, PHP_URL_HOST );
+			$origin      = '' !== $host ? $scheme . '://' . $host : home_url( '/' );
+			$field_scope = 'origin';
+			$res         = $request( [ 'origin' => $origin, 'formFactor' => $form_factor ] );
+			if ( is_wp_error( $res ) ) {
+				return new WP_Error( 'crux_request_failed', 'CrUX origin fallback failed: ' . $res->get_error_message() );
+			}
+			$code = (int) wp_remote_retrieve_response_code( $res );
+		}
+
+		if ( 404 === $code ) {
+			return [
+				'action'               => 'get_crux_field_data',
+				'url'                  => $url,
+				'strategy'             => $strategy,
+				'data_source'          => 'crux_field_28d_p75',
+				'field_scope'          => 'unavailable',
+				'field_metrics'        => [],
+				'data_separation_note' => 'Real-user 28-day rolling CrUX field data (distinct from synthetic Lighthouse lab scores). Insufficient traffic at both URL and origin levels.',
+				'cached'               => false,
+			];
+		}
+
+		if ( $code < 200 || $code >= 300 ) {
+			return new WP_Error( 'crux_http_error', sprintf( 'CrUX API returned HTTP %d.', $code ) );
+		}
+
+		$payload = json_decode( (string) wp_remote_retrieve_body( $res ), true );
+		$raw_m   = is_array( $payload['record']['metrics'] ?? null ) ? $payload['record']['metrics'] : [];
+		$extract = static function ( array $metrics, string $key ): ?float {
+			$p75 = $metrics[ $key ]['percentiles']['p75'] ?? null;
+			return is_numeric( $p75 ) ? round( (float) $p75, 3 ) : null;
+		};
+
+		$field_metrics = [
+			'lcp_ms'  => $extract( $raw_m, 'largest_contentful_paint' ),
+			'inp_ms'  => $extract( $raw_m, 'interaction_to_next_paint' ),
+			'cls'     => $extract( $raw_m, 'cumulative_layout_shift' ),
+			'ttfb_ms' => $extract( $raw_m, 'experimental_time_to_first_byte' ),
+			'fcp_ms'  => $extract( $raw_m, 'first_contentful_paint' ),
+		];
+
+		$result = [
+			'action'               => 'get_crux_field_data',
+			'url'                  => $url,
+			'post_id'              => $post_id,
+			'strategy'             => $strategy,
+			'data_source'          => 'crux_field_28d_p75',
+			'field_scope'          => $field_scope,
+			'field_metrics'        => $field_metrics,
+			'data_separation_note' => 'Real-user 28-day rolling CrUX field data (distinct from synthetic Lighthouse lab scores).',
+			'captured_at'          => gmdate( 'c' ),
+			'cached'               => false,
+		];
+
+		if ( function_exists( 'set_transient' ) ) {
+			set_transient( $cache_key, $result, self::CACHE_TTL );
+		}
+
+		$snap_type = 'desktop' === $strategy ? Snapshot_Store::TYPE_CWV_DESKTOP : Snapshot_Store::TYPE_CWV_MOBILE;
+		$snap_key  = $post_id > 0 ? 'post_' . $post_id . '_' . $strategy : $url;
+		$this->snapshots->save( $snap_type, $snap_key, $result, $post_id );
+
+		return $result;
 	}
 
 	/**
@@ -136,20 +361,32 @@ class Tool_CWV {
 			'category' => [ 'performance', 'seo', 'accessibility', 'best-practices' ],
 		];
 
-		if ( defined( 'WP_SEO_MCP_PSI_API_KEY' ) && '' !== trim( (string) WP_SEO_MCP_PSI_API_KEY ) ) {
-			$query_params['key'] = trim( (string) WP_SEO_MCP_PSI_API_KEY );
+		$api_key = self::resolve_api_key();
+		if ( '' !== $api_key ) {
+			$query_params['key'] = $api_key;
 		}
 
 		$request_url = $this->build_psi_url( $query_params );
 		$response    = wp_remote_get(
 			$request_url,
 			[
-				'timeout'    => 25,
-				'user-agent' => 'WP-SEO-MCP/' . ( defined( 'WP_SEO_MCP_VERSION' ) ? WP_SEO_MCP_VERSION : '1.3.0' ),
+				'timeout'    => self::PSI_TIMEOUT_SEC,
+				'user-agent' => 'WP-SEO-MCP/' . ( defined( 'WP_SEO_MCP_VERSION' ) ? WP_SEO_MCP_VERSION : '5.0.0' ),
 			]
 		);
 
 		if ( is_wp_error( $response ) ) {
+			$err_msg = (string) $response->get_error_message();
+			if ( false !== stripos( $err_msg, 'timed out' ) || false !== stripos( $err_msg, 'timeout' ) || false !== stripos( $err_msg, 'cURL error 28' ) ) {
+				return new WP_Error(
+					'psi_timeout_budget',
+					sprintf(
+						'Google PageSpeed Insights exceeded the %ds shared-hosting request budget (%s). Retry shortly or use get_vitals_history for cached snapshots.',
+						self::PSI_TIMEOUT_SEC,
+						$err_msg
+					)
+				);
+			}
 			return $response;
 		}
 
@@ -229,14 +466,34 @@ class Tool_CWV {
 			],
 		];
 
+		$snap_type = 'desktop' === $strategy ? Snapshot_Store::TYPE_CWV_DESKTOP : Snapshot_Store::TYPE_CWV_MOBILE;
+		if ( $this->snapshots->table_exists() ) {
+			$latest_row = $this->snapshots->get_latest( $snap_type, $key );
+			if ( is_array( $latest_row ) && is_array( $latest_row['payload'] ?? null ) ) {
+				$last = $latest_row['payload'];
+				if (
+					(string) ( $last['date'] ?? '' ) === $date_str
+					&& ( $last['field_data'] ?? null ) === $snapshot['field_data']
+					&& ( $last['lab_data'] ?? null ) === $snapshot['lab_data']
+				) {
+					$last['recorded_at'] = $ts_iso;
+					$this->snapshots->update_row( (int) $latest_row['id'], $last, $ts_iso );
+					return;
+				}
+			}
+
+			$this->snapshots->save( $snap_type, $key, $snapshot, $post_id, $ts_iso, false );
+			$this->snapshots->enforce_target_cap( $snap_type, $key, self::MAX_SNAPSHOTS_PER_KEY );
+			return;
+		}
+
+		// Fallback if table does not exist yet (pre-migration).
 		$store = get_option( self::HISTORY_OPTION_KEY, [] );
 		if ( ! is_array( $store ) ) {
 			$store = [];
 		}
 
-		$list = isset( $store[ $key ] ) && is_array( $store[ $key ] ) ? $store[ $key ] : [];
-
-		// جلوگیری از انباشت اسنپ‌شات‌های کاملاً تکراری در همان روز.
+		$list  = isset( $store[ $key ] ) && is_array( $store[ $key ] ) ? $store[ $key ] : [];
 		$count = count( $list );
 		if ( $count > 0 ) {
 			$last = $list[ $count - 1 ];
@@ -294,12 +551,24 @@ class Tool_CWV {
 			return new WP_Error( 'mcp_ssrf_blocked', 'Only URLs matching the site host can be audited.' );
 		}
 
-		$limit    = max( 1, min( self::MAX_SNAPSHOTS_PER_KEY, (int) ( $args['limit'] ?? 10 ) ) );
-		$norm_url = Path_Normalizer::normalize_url( $url );
-		$key      = md5( $norm_url . '|' . $strategy );
+		$limit     = max( 1, min( self::MAX_SNAPSHOTS_PER_KEY, (int) ( $args['limit'] ?? 10 ) ) );
+		$norm_url  = Path_Normalizer::normalize_url( $url );
+		$key       = md5( $norm_url . '|' . $strategy );
+		$snap_type = 'desktop' === $strategy ? Snapshot_Store::TYPE_CWV_DESKTOP : Snapshot_Store::TYPE_CWV_MOBILE;
 
-		$store = get_option( self::HISTORY_OPTION_KEY, [] );
-		$all   = ( is_array( $store ) && isset( $store[ $key ] ) && is_array( $store[ $key ] ) ) ? $store[ $key ] : [];
+		$all = [];
+		if ( $this->snapshots->table_exists() ) {
+			$rows = $this->snapshots->get_history( $snap_type, $key, self::MAX_SNAPSHOTS_PER_KEY );
+			foreach ( $rows as $r ) {
+				if ( is_array( $r['payload'] ?? null ) ) {
+					$all[] = $r['payload'];
+				}
+			}
+		}
+		if ( empty( $all ) ) {
+			$store = get_option( self::HISTORY_OPTION_KEY, [] );
+			$all   = ( is_array( $store ) && isset( $store[ $key ] ) && is_array( $store[ $key ] ) ) ? $store[ $key ] : [];
+		}
 		$slice = array_values( array_slice( $all, -$limit ) );
 		$cnt   = count( $slice );
 

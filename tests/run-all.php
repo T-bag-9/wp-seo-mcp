@@ -95,6 +95,34 @@ require_once __DIR__ . '/test-mission7-retention-cron-telemetry.php';
 require_once __DIR__ . '/test-mission8-yoast-sync-and-redirects.php';
 require_once __DIR__ . '/test-mission9-shared-hosting-budgets.php';
 require_once __DIR__ . '/test-mission10-multisite-policy.php';
+require_once __DIR__ . '/test-v360-wave1-wave2.php';
+require_once __DIR__ . '/test-v360-wave3-batch-widgets.php';
+require_once __DIR__ . '/test-v360-wave4-classic-html.php';
+require_once __DIR__ . '/test-v370-wave1-elementor-repeaters-and-post-core.php';
+require_once __DIR__ . '/test-v370-wave2-gutenberg-media-schema.php';
+require_once __DIR__ . '/test-v370-wave3-surfaces-menus-custom-meta.php';
+require_once __DIR__ . '/test-v380-keywords-and-bundle-compiler.php';
+require_once __DIR__ . '/test-v390-keyword-discovery.php';
+require_once __DIR__ . '/test-v3100-content-intelligence.php';
+require_once __DIR__ . '/test-v400-competitor-intelligence.php';
+require_once __DIR__ . '/test-v410-byok-and-policy-engine.php';
+require_once __DIR__ . '/test-v420-keyword-wave-a.php';
+require_once __DIR__ . '/test-v420-keyword-wave-b.php';
+require_once __DIR__ . '/test-v420-keyword-wave-c.php';
+require_once __DIR__ . '/test-v420-keyword-wave-d.php';
+require_once __DIR__ . '/test-v430-wave1-crawl-hygiene.php';
+require_once __DIR__ . '/test-v430-wave2-blast-radius-recovery.php';
+require_once __DIR__ . '/test-v500-wave1-commerce-intelligence.php';
+require_once __DIR__ . '/test-v500-wave2-regression-guard.php';
+require_once __DIR__ . '/test-v510-wave1a-debt-and-snapshots.php';
+require_once __DIR__ . '/test-v510-wave1b-perf-diagnostics.php';
+require_once __DIR__ . '/test-v520-wave2a-scale-and-content-intel.php';
+require_once __DIR__ . '/test-v520-wave2b-commerce-and-search.php';
+require_once __DIR__ . '/test-v530-wave3a-perf-mutations-and-jobs.php';
+require_once __DIR__ . '/test-v530-wave3b-lcp-assets-and-media.php';
+require_once __DIR__ . '/test-v540-wave4a-builder-perf.php';
+require_once __DIR__ . '/test-v540-wave4b-watchdog-crux-cf.php';
+require_once __DIR__ . '/test-license-manager.php';
 
 $suites = [
 	'Security & Auth'       => 'run_security_auth_tests',
@@ -154,6 +182,34 @@ $suites = [
 	'Mission 8 Yoast Sync/Redir'=> 'run_mission8_yoast_sync_and_redirects_tests',
 	'Mission 9 Shared Budgets'  => 'run_mission9_shared_hosting_budgets_tests',
 	'Mission 10 Multisite'      => 'run_mission10_multisite_policy_tests',
+	'v3.6.0 Wave 1 & 2'         => 'run_v360_wave1_wave2_tests',
+	'v3.6.0 Wave 3 Batch'       => 'run_v360_wave3_batch_widgets_tests',
+	'v3.6.0 Wave 4 ClassicHTML' => 'run_v360_wave4_classic_html_tests',
+	'v3.7.0 Wave 1 Exp.'        => 'run_v370_wave1_elementor_repeaters_and_post_core_tests',
+	'v3.7.0 Wave 2 Exp.'        => 'run_v370_wave2_gutenberg_media_schema_tests',
+	'v3.7.0 Wave 3 Surfaces'    => 'run_v370_wave3_surfaces_menus_custom_meta_tests',
+	'v3.8.0 Keywords & Bundle'  => 'run_v380_keywords_and_bundle_compiler_tests',
+	'v3.9.0 Keyword Discovery'  => 'run_v390_keyword_discovery_tests',
+	'v3.10.0 Content Intel.'    => 'run_v3100_content_intelligence_tests',
+	'v4.0.0 Competitor Intel.'  => 'run_v400_competitor_intelligence_tests',
+	'v4.1.0 BYOK & Policy'      => 'run_v410_byok_and_policy_engine_tests',
+	'v4.2.0 Keyword Wave A'     => 'run_v420_keyword_wave_a_tests',
+	'v4.2.0 Keyword Wave B'     => 'run_v420_keyword_wave_b_tests',
+	'v4.2.0 Keyword Wave C'     => 'run_v420_keyword_wave_c_tests',
+	'v4.2.0 Keyword Wave D'     => 'run_v420_keyword_wave_d_tests',
+	'v4.3.0 Wave 1 Crawl'       => 'run_v430_wave1_crawl_hygiene_tests',
+	'v4.3.0 Wave 2 Recovery'    => 'run_v430_wave2_blast_radius_recovery_tests',
+	'v5.0.0 Wave 1 Commerce'    => 'run_v500_wave1_commerce_intelligence_tests',
+	'v5.0.0 Wave 2 Regression'  => 'run_v500_wave2_regression_guard_tests',
+	'v5.1.0 Wave 1A Debt/Snap'  => 'run_v510_wave1a_debt_and_snapshots_tests',
+	'v5.1.0 Wave 1B Perf/Cache' => 'run_v510_wave1b_perf_diagnostics_tests',
+	'v5.2.0 Wave 2A Scale/Intel' => 'run_v520_wave2a_scale_and_content_intel_tests',
+	'v5.2.0 Wave 2B Woo/Search'  => 'run_v520_wave2b_commerce_and_search_tests',
+	'v5.3.0 Wave 3A Perf/Jobs'   => 'run_v530_wave3a_perf_mutations_and_jobs_tests',
+	'v5.3.0 Wave 3B LCP/Media'   => 'run_v530_wave3b_lcp_assets_and_media_tests',
+	'v5.4.0 Wave 4A Builder'     => 'run_v540_wave4a_builder_perf_tests',
+	'v5.4.0 Wave 4B Watchdog/CF' => 'run_v540_wave4b_watchdog_crux_cf_tests',
+	'License Manager'           => 'run_license_manager_tests',
 ];
 
 foreach ( $suites as $label => $fn ) {

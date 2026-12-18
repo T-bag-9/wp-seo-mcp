@@ -8,6 +8,7 @@ use WP_SEO_MCP\Adapters\Native_Adapter;
 use WP_SEO_MCP\Adapters\SEO_Adapter_Interface;
 use WP_SEO_MCP\Integrations\Schema_Runtime;
 use WP_SEO_MCP\MCP\Tool_Registry;
+use WP_SEO_MCP\Security\Atomic_Lock;
 use WP_SEO_MCP\Security\Audit_Logger;
 use WP_SEO_MCP\Security\Guard;
 
@@ -23,6 +24,18 @@ class Tool_Schema_Graph {
 		'Course',
 		'LocalBusiness',
 		'EducationalOrganization',
+		'Article',
+		'BlogPosting',
+		'HowTo',
+		'Service',
+		'Organization',
+	];
+
+	private const ALLOWED_PATCH_TEXT_FIELDS = [
+		'headline',
+		'name',
+		'description',
+		'alternateName',
 	];
 
 	private const PROTECTED_DISABLE_TYPES = [
@@ -44,14 +57,14 @@ class Tool_Schema_Graph {
 	public function register( Tool_Registry $registry ): void {
 		$registry->register(
 			'manage_schema_graph',
-			'Inspect or safely manage per-post JSON-LD schema overrides (_wp_seo_mcp_schema_overrides) applied via the active SEO plugin JSON-LD filter or native JSON-LD output. Supports FAQPage, Person, Course, LocalBusiness, and EducationalOrganization.',
+			'Inspect or safely manage per-post JSON-LD schema overrides (_wp_seo_mcp_schema_overrides) applied via the active SEO plugin JSON-LD filter or native JSON-LD output. Supports FAQPage, Person, Course, LocalBusiness, EducationalOrganization, Article, BlogPosting, HowTo, Service, Organization, and patch_entity_text.',
 			[
 				'type'       => 'object',
 				'required'   => [ 'action', 'post_id' ],
 				'properties' => [
 					'action'            => [
 						'type'        => 'string',
-						'enum'        => [ 'inspect_overrides', 'upsert_entity', 'disable_entity', 'clear_overrides' ],
+						'enum'        => [ 'inspect_overrides', 'upsert_entity', 'disable_entity', 'clear_overrides', 'patch_entity_text' ],
 						'description' => 'Operation to perform.',
 					],
 					'post_id'           => [
@@ -62,6 +75,10 @@ class Tool_Schema_Graph {
 						'type'        => 'string',
 						'description' => 'Unique key for the schema entity (for upsert_entity, e.g. faq_main, person_main).',
 					],
+					'patch_key'         => [
+						'type'        => 'string',
+						'description' => 'Unique key for text patch (for patch_entity_text, e.g. article_headline).',
+					],
 					'schema_type'       => [
 						'type'        => 'string',
 						'enum'        => self::ALLOWED_TYPES,
@@ -69,16 +86,44 @@ class Tool_Schema_Graph {
 					],
 					'fields'            => [
 						'type'                 => 'object',
-						'description'          => 'Structured fields by schema_type: FAQPage {questions: [{question, answer}]}, Person {name, jobTitle, sameAs: [url]}, Course {name, description, provider_name, provider_url, inLanguage}, LocalBusiness/EducationalOrganization {name, telephone, address}.',
+						'description'          => 'Structured fields by schema_type.',
 						'additionalProperties' => true,
 						'properties'           => [
 							'questions'     => [
 								'type'        => 'array',
 								'description' => 'FAQPage items: array of {question, answer}.',
 							],
+							'steps'         => [
+								'type'        => 'array',
+								'description' => 'HowTo steps: array of {name, text}.',
+							],
+							'headline'      => [
+								'type'        => 'string',
+								'description' => 'Article / BlogPosting headline.',
+							],
 							'name'          => [
 								'type'        => 'string',
-								'description' => 'Entity name (Person, Course, LocalBusiness, EducationalOrganization).',
+								'description' => 'Entity name (Person, Course, LocalBusiness, EducationalOrganization, HowTo, Service, Organization).',
+							],
+							'author_name'   => [
+								'type'        => 'string',
+								'description' => 'Article / BlogPosting author name.',
+							],
+							'keywords'      => [
+								'type'        => 'array',
+								'description' => 'Article / BlogPosting keywords array.',
+							],
+							'serviceType'   => [
+								'type'        => 'string',
+								'description' => 'Service type.',
+							],
+							'areaServed'    => [
+								'type'        => 'string',
+								'description' => 'Service areaServed.',
+							],
+							'logo'          => [
+								'type'        => 'string',
+								'description' => 'Organization logo URL.',
 							],
 							'jobTitle'      => [
 								'type'        => 'string',
@@ -86,19 +131,19 @@ class Tool_Schema_Graph {
 							],
 							'sameAs'        => [
 								'type'        => 'array',
-								'description' => 'Social/profile URLs for Person.',
+								'description' => 'Social/profile URLs for Person or Organization.',
 							],
 							'description'   => [
 								'type'        => 'string',
-								'description' => 'Course or organization description.',
+								'description' => 'Entity description.',
 							],
 							'provider_name' => [
 								'type'        => 'string',
-								'description' => 'Course provider organization name.',
+								'description' => 'Course or Service provider organization name.',
 							],
 							'provider_url'  => [
 								'type'        => 'string',
-								'description' => 'Course provider organization URL.',
+								'description' => 'Course or Service provider organization URL.',
 							],
 							'inLanguage'    => [
 								'type'        => 'string',
@@ -106,7 +151,7 @@ class Tool_Schema_Graph {
 							],
 							'telephone'     => [
 								'type'        => 'string',
-								'description' => 'LocalBusiness / EducationalOrganization telephone.',
+								'description' => 'LocalBusiness / EducationalOrganization / Organization telephone.',
 							],
 							'address'       => [
 								'type'        => 'string',
@@ -114,13 +159,23 @@ class Tool_Schema_Graph {
 							],
 						],
 					],
+					'text_fields'       => [
+						'type'        => 'object',
+						'description' => 'For patch_entity_text: map of allowed text fields (headline, name, description, alternateName) to override on matching existing JSON-LD nodes.',
+						'properties'  => [
+							'headline'      => [ 'type' => 'string' ],
+							'name'          => [ 'type' => 'string' ],
+							'description'   => [ 'type' => 'string' ],
+							'alternateName' => [ 'type' => 'string' ],
+						],
+					],
 					'target_type'       => [
 						'type'        => 'string',
-						'description' => 'Schema @type to disable on this post (for disable_entity, e.g. Article).',
+						'description' => 'Schema @type to disable or patch on this post (e.g. Article).',
 					],
 					'target_id_contains' => [
 						'type'        => 'string',
-						'description' => 'Substring of @id to disable on this post (for disable_entity, e.g. #author).',
+						'description' => 'Substring of @id to disable or patch on this post (e.g. #author).',
 					],
 					'allow_duplicate'    => [
 						'type'        => 'boolean',
@@ -158,8 +213,11 @@ class Tool_Schema_Graph {
 			case 'clear_overrides':
 				return $this->clear_overrides( $post_id );
 
+			case 'patch_entity_text':
+				return $this->patch_entity_text( $post_id, $args );
+
 			default:
-				return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use inspect_overrides, upsert_entity, disable_entity, or clear_overrides.' );
+				return new WP_Error( 'mcp_invalid_action', 'Invalid action. Use inspect_overrides, upsert_entity, disable_entity, clear_overrides, or patch_entity_text.' );
 		}
 	}
 
@@ -342,9 +400,89 @@ class Tool_Schema_Graph {
 			'disabled_types' => [],
 			'disabled_ids'   => [],
 			'entities'       => [],
+			'text_patches'   => [],
 		];
 
 		return $this->commit_overrides( $post->ID, $old_overrides, $new_overrides, Guard::RISK_HIGH );
+	}
+
+	/**
+	 * Patch safe text fields (headline, name, description, alternateName) on existing JSON-LD nodes.
+	 *
+	 * @return array|WP_Error
+	 */
+	private function patch_entity_text( int $post_id, array $args ) {
+		$scope_check = $this->guard->require_scope( 'meta_write' );
+		if ( is_wp_error( $scope_check ) ) {
+			return $scope_check;
+		}
+
+		$post = $this->validate_writable_unlocked( $post_id );
+		if ( is_wp_error( $post ) ) {
+			return $post;
+		}
+
+		$patch_key  = isset( $args['patch_key'] ) && is_string( $args['patch_key'] ) ? sanitize_key( $args['patch_key'] ) : '';
+		$target_type = isset( $args['target_type'] ) && is_string( $args['target_type'] ) ? trim( sanitize_text_field( $args['target_type'] ) ) : '';
+		$target_id   = isset( $args['target_id_contains'] ) && is_string( $args['target_id_contains'] ) ? trim( sanitize_text_field( $args['target_id_contains'] ) ) : '';
+		$raw_fields  = isset( $args['text_fields'] ) && is_array( $args['text_fields'] ) ? $args['text_fields'] : [];
+
+		if ( '' === $patch_key ) {
+			return new WP_Error( 'mcp_missing_patch_key', 'patch_key is required for patch_entity_text.' );
+		}
+
+		if ( '' === $target_type && '' === $target_id ) {
+			return new WP_Error( 'mcp_missing_patch_target', 'Provide target_type and/or target_id_contains for patch_entity_text.' );
+		}
+
+		if ( empty( $raw_fields ) ) {
+			return new WP_Error( 'mcp_empty_patch_fields', 'text_fields must contain at least one allowed text field.' );
+		}
+
+		$clean_fields = [];
+		foreach ( $raw_fields as $k => $v ) {
+			$key_str = (string) $k;
+			if ( ! in_array( $key_str, self::ALLOWED_PATCH_TEXT_FIELDS, true ) ) {
+				return new WP_Error(
+					'mcp_invalid_patch_field',
+					sprintf( 'Field "%s" is not allowed in text_fields. Allowed: %s.', $key_str, implode( ', ', self::ALLOWED_PATCH_TEXT_FIELDS ) )
+				);
+			}
+			if ( ! is_string( $v ) ) {
+				continue;
+			}
+			$sanitized = 'description' === $key_str
+				? trim( sanitize_textarea_field( wp_strip_all_tags( $v ) ) )
+				: trim( sanitize_text_field( wp_strip_all_tags( $v ) ) );
+			$sanitized = function_exists( 'mb_substr' ) ? mb_substr( $sanitized, 0, 500 ) : substr( $sanitized, 0, 500 );
+			if ( '' !== $sanitized ) {
+				$clean_fields[ $key_str ] = $sanitized;
+			}
+		}
+
+		if ( empty( $clean_fields ) ) {
+			return new WP_Error( 'mcp_empty_patch_fields', 'text_fields must contain at least one non-empty string value.' );
+		}
+
+		$old_overrides = Schema_Runtime::get_overrides( $post->ID );
+		$new_overrides = $old_overrides;
+		if ( ! isset( $new_overrides['text_patches'] ) || ! is_array( $new_overrides['text_patches'] ) ) {
+			$new_overrides['text_patches'] = [];
+		}
+
+		$patch_entry = [
+			'text_fields' => $clean_fields,
+		];
+		if ( '' !== $target_type ) {
+			$patch_entry['target_type'] = $target_type;
+		}
+		if ( '' !== $target_id ) {
+			$patch_entry['target_id_contains'] = $target_id;
+		}
+
+		$new_overrides['text_patches'][ $patch_key ] = $patch_entry;
+
+		return $this->commit_overrides( $post->ID, $old_overrides, $new_overrides, Guard::RISK_MEDIUM );
 	}
 
 	/**
@@ -377,7 +515,7 @@ class Tool_Schema_Graph {
 			];
 		}
 
-		if ( $this->guard->should_stage_changes( $risk ) ) {
+		if ( $this->guard->should_stage_changes( $risk, $post_id ) ) {
 			$log_id = $this->logger->record(
 				'manage_schema_graph',
 				$post_id,
@@ -397,13 +535,16 @@ class Tool_Schema_Graph {
 			];
 		}
 
-		$exec = $this->logger->execute_live_mutation(
-			'manage_schema_graph',
+		$exec = Atomic_Lock::with_post_lock(
 			$post_id,
-			'schema:override',
-			$old_json,
-			$new_json,
-			[ 'risk_level' => $risk ]
+			fn() => $this->logger->execute_live_mutation(
+				'manage_schema_graph',
+				$post_id,
+				'schema:override',
+				$old_json,
+				$new_json,
+				[ 'risk_level' => $risk ]
+			)
 		);
 		if ( is_wp_error( $exec ) ) {
 			return $exec;
@@ -597,6 +738,148 @@ class Tool_Schema_Graph {
 						}
 						$entity['address'] = $addr;
 					}
+				}
+				if ( ! empty( $fields['sameAs'] ) && is_array( $fields['sameAs'] ) ) {
+					$sa = [];
+					foreach ( $fields['sameAs'] as $u ) {
+						if ( is_string( $u ) ) {
+							$clean = $this->sanitize_http_url( $u );
+							if ( '' !== $clean ) {
+								$sa[] = $clean;
+							}
+						}
+					}
+					if ( ! empty( $sa ) ) {
+						$entity['sameAs'] = $sa;
+					}
+				}
+				return $entity;
+
+			case 'Article':
+			case 'BlogPosting':
+				$headline = trim( sanitize_text_field( wp_strip_all_tags( (string) ( $fields['headline'] ?? '' ) ) ) );
+				if ( '' === $headline ) {
+					return new WP_Error( 'mcp_missing_article_headline', sprintf( '%s schema requires fields.headline.', $type ) );
+				}
+				$entity = [
+					'@type'      => $type,
+					'headline'   => $headline,
+					'inLanguage' => ! empty( $fields['inLanguage'] ) && is_string( $fields['inLanguage'] )
+						? sanitize_text_field( $fields['inLanguage'] )
+						: self::resolve_default_language(),
+				];
+				if ( ! empty( $fields['description'] ) && is_string( $fields['description'] ) ) {
+					$entity['description'] = sanitize_textarea_field( wp_strip_all_tags( $fields['description'] ) );
+				}
+				if ( ! empty( $fields['author_name'] ) && is_string( $fields['author_name'] ) ) {
+					$entity['author'] = [
+						'@type' => 'Person',
+						'name'  => sanitize_text_field( wp_strip_all_tags( $fields['author_name'] ) ),
+					];
+				}
+				if ( ! empty( $fields['keywords'] ) && is_array( $fields['keywords'] ) ) {
+					$kw = [];
+					foreach ( $fields['keywords'] as $item ) {
+						if ( is_string( $item ) ) {
+							$clean_kw = trim( sanitize_text_field( wp_strip_all_tags( $item ) ) );
+							if ( '' !== $clean_kw ) {
+								$kw[] = $clean_kw;
+							}
+						}
+					}
+					if ( ! empty( $kw ) ) {
+						$entity['keywords'] = array_values( array_unique( $kw ) );
+					}
+				}
+				return $entity;
+
+			case 'HowTo':
+				$name = trim( sanitize_text_field( wp_strip_all_tags( (string) ( $fields['name'] ?? '' ) ) ) );
+				if ( '' === $name ) {
+					return new WP_Error( 'mcp_missing_howto_name', 'HowTo schema requires fields.name.' );
+				}
+				$raw_steps = isset( $fields['steps'] ) && is_array( $fields['steps'] ) ? $fields['steps'] : [];
+				$steps     = [];
+				foreach ( $raw_steps as $step ) {
+					if ( ! is_array( $step ) ) {
+						continue;
+					}
+					$s_name = trim( sanitize_text_field( wp_strip_all_tags( (string) ( $step['name'] ?? '' ) ) ) );
+					$s_text = trim( sanitize_textarea_field( wp_strip_all_tags( (string) ( $step['text'] ?? '' ) ) ) );
+					if ( '' === $s_name || '' === $s_text ) {
+						continue;
+					}
+					$steps[] = [
+						'@type' => 'HowToStep',
+						'name'  => $s_name,
+						'text'  => $s_text,
+					];
+				}
+				if ( empty( $steps ) ) {
+					return new WP_Error( 'mcp_missing_howto_steps', 'HowTo schema requires at least one valid {name, text} entry in fields.steps.' );
+				}
+				$entity = [
+					'@type' => 'HowTo',
+					'name'  => $name,
+					'step'  => $steps,
+				];
+				if ( ! empty( $fields['description'] ) && is_string( $fields['description'] ) ) {
+					$entity['description'] = sanitize_textarea_field( wp_strip_all_tags( $fields['description'] ) );
+				}
+				return $entity;
+
+			case 'Service':
+				$name = trim( sanitize_text_field( wp_strip_all_tags( (string) ( $fields['name'] ?? '' ) ) ) );
+				if ( '' === $name ) {
+					return new WP_Error( 'mcp_missing_service_name', 'Service schema requires fields.name.' );
+				}
+				$entity = [
+					'@type' => 'Service',
+					'name'  => $name,
+				];
+				if ( ! empty( $fields['description'] ) && is_string( $fields['description'] ) ) {
+					$entity['description'] = sanitize_textarea_field( wp_strip_all_tags( $fields['description'] ) );
+				}
+				if ( ! empty( $fields['serviceType'] ) && is_string( $fields['serviceType'] ) ) {
+					$entity['serviceType'] = sanitize_text_field( wp_strip_all_tags( $fields['serviceType'] ) );
+				}
+				if ( ! empty( $fields['areaServed'] ) && is_string( $fields['areaServed'] ) ) {
+					$entity['areaServed'] = sanitize_text_field( wp_strip_all_tags( $fields['areaServed'] ) );
+				}
+				if ( ! empty( $fields['provider_name'] ) && is_string( $fields['provider_name'] ) ) {
+					$provider = [
+						'@type' => 'Organization',
+						'name'  => sanitize_text_field( wp_strip_all_tags( $fields['provider_name'] ) ),
+					];
+					if ( ! empty( $fields['provider_url'] ) && is_string( $fields['provider_url'] ) ) {
+						$safe_url = $this->sanitize_http_url( $fields['provider_url'] );
+						if ( '' !== $safe_url ) {
+							$provider['url'] = $safe_url;
+						}
+					}
+					$entity['provider'] = $provider;
+				}
+				return $entity;
+
+			case 'Organization':
+				$name = trim( sanitize_text_field( wp_strip_all_tags( (string) ( $fields['name'] ?? '' ) ) ) );
+				if ( '' === $name ) {
+					return new WP_Error( 'mcp_missing_org_name', 'Organization schema requires fields.name.' );
+				}
+				$entity = [
+					'@type' => 'Organization',
+					'name'  => $name,
+				];
+				foreach ( [ 'url', 'logo' ] as $uk ) {
+					if ( ! empty( $fields[ $uk ] ) && is_string( $fields[ $uk ] ) ) {
+						$safe_url = $this->sanitize_http_url( $fields[ $uk ] );
+						if ( '' !== $safe_url ) {
+							$entity[ $uk ] = $safe_url;
+						}
+					}
+				}
+				if ( ! empty( $fields['telephone'] ) && is_string( $fields['telephone'] ) ) {
+					$entity['telephone'] = sanitize_text_field( wp_strip_all_tags( $fields['telephone'] ) );
 				}
 				if ( ! empty( $fields['sameAs'] ) && is_array( $fields['sameAs'] ) ) {
 					$sa = [];

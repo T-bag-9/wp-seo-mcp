@@ -171,13 +171,14 @@ function run_wave10a_citation_cwv_schema_tests(): void {
 	test_assert_same( 1, (int) ( $hist_dedup['snapshots_count'] ?? 0 ), '10A.18: Identical same-day CWV snapshot is deduplicated' );
 
 	// Second snapshot on next day: Lab IMPROVED (+20 perf, -1100ms LCP) while Field REGRESSED (+450ms LCP)
+	$next_day_ts              = gmdate( 'c', time() + 86400 );
 	$v2                       = $v1;
-	$v2['captured_at']        = '2026-12-11T10:00:00+00:00';
+	$v2['captured_at']        = $next_day_ts;
 	$v2['field_metrics']['lcp']['p75'] = 2650;
 	$v2['field_metrics']['lcp']['category'] = 'AVERAGE';
 	$v2['lab_scores']['performance'] = 82;
 	$v2['lab_metrics']['lcp_ms']     = 2500;
-	$tool_cwv->record_history_snapshot( $v2, 10102, '2026-12-11T10:00:00+00:00' );
+	$tool_cwv->record_history_snapshot( $v2, 10102, $next_day_ts );
 
 	$hist = $tool_cwv->handle( [ 'action' => 'get_vitals_history', 'post_id' => 10102, 'strategy' => 'mobile' ] );
 	test_assert_same( 2, (int) ( $hist['snapshots_count'] ?? 0 ), '10A.19: get_vitals_history stores and returns 2 dated snapshots' );

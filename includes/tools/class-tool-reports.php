@@ -46,9 +46,11 @@ class Tool_Reports {
 						'type'        => 'string',
 						'enum'        => [
 							'executive_health',
+							'seo_performance_executive',
 							'change_impact',
 							'internal_links',
 							'handover_pack',
+							'measure_batch_impact',
 							'health_snapshot',
 							'federation_status',
 							'manage_webhooks',
@@ -86,7 +88,15 @@ class Tool_Reports {
 					],
 					'batch_id'             => [
 						'type'        => 'string',
-						'description' => 'Target staged batch_id for create_approval_link.',
+						'description' => 'Target staged batch_id for create_approval_link or measure_batch_impact.',
+					],
+					'log_id'               => [
+						'type'        => 'integer',
+						'description' => 'Optional single applied log_id for measure_batch_impact.',
+					],
+					'window_days'          => [
+						'type'        => 'integer',
+						'description' => 'Comparison window in days before/after for measure_batch_impact (7..60, default 14).',
 					],
 					'ttl_hours'            => [
 						'type'        => 'integer',
@@ -198,8 +208,9 @@ class Tool_Reports {
 			if ( is_wp_error( $res ) ) {
 				return $res;
 			}
-			$res['action'] = 'create_approval_link';
-			return $res;
+			$safe           = Client_Approval_Portal::redact_for_mcp( $res );
+			$safe['action'] = 'create_approval_link';
+			return $safe;
 		}
 
 		if ( 'get_branding' === $action ) {
@@ -241,7 +252,7 @@ class Tool_Reports {
 
 		return new WP_Error(
 			'mcp_invalid_action',
-			'Invalid action. Use executive_health, change_impact, internal_links, handover_pack, health_snapshot, federation_status, manage_webhooks, create_approval_link, get_branding, or update_branding.'
+			'Invalid action. Use executive_health, seo_performance_executive, change_impact, internal_links, handover_pack, health_snapshot, federation_status, manage_webhooks, create_approval_link, get_branding, or update_branding.'
 		);
 	}
 

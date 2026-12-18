@@ -23,7 +23,7 @@ class Tool_Registry {
 
 	private const ALLOWED_SCOPES = [ 'read_only', 'meta_write', 'content_write', 'technical_admin' ];
 
-	public const ALLOWED_PROFILES = [ 'full', 'audit_only', 'seo_core', 'ecommerce', 'content_editor', 'aeo_intelligence' ];
+	public const ALLOWED_PROFILES = [ 'full', 'audit_only', 'seo_core', 'ecommerce', 'content_editor', 'aeo_intelligence', 'performance' ];
 
 	private const PROFILE_TOOLS = [
 		'audit_only'       => [
@@ -35,6 +35,8 @@ class Tool_Registry {
 			'audit_taxonomy_archive_health',
 			'audit_elementor_page_weight',
 			'audit_core_web_vitals',
+			'audit_performance_health',
+			'audit_assets_and_lcp',
 			'audit_site_health',
 			'audit_woocommerce_seo',
 			'analyze_internal_links',
@@ -42,6 +44,8 @@ class Tool_Registry {
 			'get_search_console_data',
 			'analyze_gsc_opportunities',
 			'generate_seo_report',
+			'inspect_editable_surfaces',
+			'research_keywords',
 		],
 		'seo_core'         => [
 			'audit_posts_seo',
@@ -59,11 +63,17 @@ class Tool_Registry {
 			'manage_internal_links',
 			'manage_404_and_redirects',
 			'audit_core_web_vitals',
+			'audit_performance_health',
 			'audit_site_health',
 			'get_search_console_data',
 			'analyze_gsc_opportunities',
 			'manage_bulk_operations',
 			'generate_seo_report',
+			'edit_post_core_text',
+			'inspect_editable_surfaces',
+			'edit_site_and_meta_text',
+			'research_keywords',
+			'compile_optimization_bundle',
 		],
 		'ecommerce'        => [
 			'audit_posts_seo',
@@ -81,6 +91,7 @@ class Tool_Registry {
 			'manage_internal_links',
 			'manage_404_and_redirects',
 			'audit_core_web_vitals',
+			'audit_performance_health',
 			'audit_site_health',
 			'get_search_console_data',
 			'analyze_gsc_opportunities',
@@ -88,6 +99,11 @@ class Tool_Registry {
 			'generate_seo_report',
 			'audit_woocommerce_seo',
 			'manage_woocommerce_seo',
+			'edit_post_core_text',
+			'inspect_editable_surfaces',
+			'edit_site_and_meta_text',
+			'research_keywords',
+			'compile_optimization_bundle',
 		],
 		'content_editor'   => [
 			'audit_posts_seo',
@@ -100,6 +116,12 @@ class Tool_Registry {
 			'manage_internal_links',
 			'edit_gutenberg_blocks',
 			'edit_elementor_text',
+			'edit_classic_html_text',
+			'edit_post_core_text',
+			'inspect_editable_surfaces',
+			'edit_site_and_meta_text',
+			'research_keywords',
+			'compile_optimization_bundle',
 		],
 		'aeo_intelligence' => [
 			'diagnose_page',
@@ -110,6 +132,17 @@ class Tool_Registry {
 			'audit_indexability_conflicts',
 			'get_search_console_data',
 			'analyze_gsc_opportunities',
+			'generate_seo_report',
+			'inspect_editable_surfaces',
+			'research_keywords',
+		],
+		'performance'      => [
+			'audit_performance_health',
+			'audit_assets_and_lcp',
+			'manage_performance_optimizations',
+			'audit_core_web_vitals',
+			'audit_elementor_page_weight',
+			'audit_site_health',
 			'generate_seo_report',
 		],
 	];
@@ -307,6 +340,19 @@ class Tool_Registry {
 	 * @return mixed
 	 */
 	public function execute( string $name, array $arguments ) {
+		if (
+			class_exists( \WP_SEO_MCP\Security\License_Manager::class )
+			&& \WP_SEO_MCP\Security\License_Manager::is_enforcement_enabled()
+			&& ! \WP_SEO_MCP\Security\License_Manager::is_active()
+			&& empty( $this->tools[ $name ]['annotations']['readOnlyHint'] )
+		) {
+			return new \WP_Error(
+				'mcp_license_required',
+				'An active WP SEO MCP license is required for write operations. Activate your license in WP SEO MCP → Settings.',
+				[ 'status' => 402 ]
+			);
+		}
+
 		$callback = $this->tools[ $name ]['callback'];
 		return call_user_func( $callback, $arguments );
 	}

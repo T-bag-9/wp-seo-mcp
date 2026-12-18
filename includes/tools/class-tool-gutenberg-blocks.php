@@ -7,6 +7,7 @@ namespace WP_SEO_MCP\Tools;
 use WP_SEO_MCP\Integrations\Elementor_V2_Service;
 use WP_SEO_MCP\Integrations\Gutenberg_Service;
 use WP_SEO_MCP\MCP\Tool_Registry;
+use WP_SEO_MCP\Security\Atomic_Lock;
 use WP_SEO_MCP\Security\Audit_Logger;
 use WP_SEO_MCP\Security\Guard;
 
@@ -27,48 +28,73 @@ class Tool_Gutenberg_Blocks {
 	public function register( Tool_Registry $registry ): void {
 		$registry->register(
 			'edit_gutenberg_blocks',
-			'Safely inspect and edit Gutenberg blocks (core/heading, core/paragraph, core/button, core/image) using parse_blocks/serialize_blocks, and sync image ALT attributes from the Media Library.',
+			'Safely inspect and edit Gutenberg blocks (core/heading, core/paragraph, core/button, core/image, core/list-item, core/quote, core/details, core/table) using parse_blocks/serialize_blocks, and sync image ALT attributes from the Media Library.',
 			[
 				'type'       => 'object',
 				'properties' => [
-					'action'      => [
+					'action'        => [
 						'type'        => 'string',
 						'enum'        => [ 'list_blocks', 'update_block', 'sync_image_alts' ],
 						'description' => 'Operation to perform on Gutenberg blocks.',
 					],
-					'post_id'     => [
+					'post_id'       => [
 						'type'        => 'integer',
 						'description' => 'Target WordPress post ID.',
 					],
-					'block_path'  => [
+					'block_path'    => [
 						'type'        => 'string',
 						'description' => 'Dot-separated block index path (e.g. "0" or "1.0.2") for update_block.',
 					],
-					'text'        => [
+					'text'          => [
 						'type'        => 'string',
-						'description' => 'Updated text for core/heading, core/paragraph, or core/button.',
+						'description' => 'Updated text for core/heading, core/paragraph, core/button, core/list-item, core/quote, or core/table cell.',
 					],
-					'level'       => [
+					'level'         => [
 						'type'        => 'integer',
 						'description' => 'Heading level (1-6) for core/heading.',
 					],
-					'url'         => [
+					'url'           => [
 						'type'        => 'string',
 						'description' => 'Link URL for core/button.',
 					],
-					'is_external' => [
+					'is_external'   => [
 						'type'        => 'boolean',
 						'description' => 'Open link in a new tab (target="_blank") for core/button.',
 					],
-					'nofollow'    => [
+					'nofollow'      => [
 						'type'        => 'boolean',
 						'description' => 'Add rel="nofollow" for core/button.',
 					],
-					'alt'         => [
+					'alt'           => [
 						'type'        => 'string',
 						'description' => 'Image ALT text for core/image.',
 					],
-					'dry_run'     => [
+					'caption'       => [
+						'type'        => 'string',
+						'description' => 'Image figcaption text for core/image.',
+					],
+					'citation'      => [
+						'type'        => 'string',
+						'description' => 'Citation (<cite>) text for core/quote.',
+					],
+					'summary'       => [
+						'type'        => 'string',
+						'description' => 'Summary (<summary>) text for core/details.',
+					],
+					'table_section' => [
+						'type'        => 'string',
+						'enum'        => [ 'head', 'body', 'foot' ],
+						'description' => 'Table section for core/table cell updates (default "body").',
+					],
+					'row'           => [
+						'type'        => 'integer',
+						'description' => 'Zero-based row index for core/table cell updates.',
+					],
+					'col'           => [
+						'type'        => 'integer',
+						'description' => 'Zero-based column index for core/table cell updates.',
+					],
+					'dry_run'       => [
 						'type'        => 'boolean',
 						'default'     => true,
 						'description' => 'For sync_image_alts: preview changes without writing (default true).',
@@ -191,7 +217,7 @@ class Tool_Gutenberg_Blocks {
 
 		$snapshot_hash = $this->logger->compute_live_snapshot_hash( $post_id, 'gutenberg:block', $new_json );
 
-		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM ) ) {
+		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM, $post_id ) ) {
 			$log_id = $this->logger->record(
 				'edit_gutenberg_blocks',
 				$post_id,
@@ -216,16 +242,19 @@ class Tool_Gutenberg_Blocks {
 			];
 		}
 
-		$exec = $this->logger->execute_live_mutation(
-			'edit_gutenberg_blocks',
+		$exec = Atomic_Lock::with_post_lock(
 			$post_id,
-			'gutenberg:block',
-			$old_json,
-			$new_json,
-			[
-				'risk_level'    => Guard::RISK_MEDIUM,
-				'snapshot_hash' => $snapshot_hash,
-			]
+			fn() => $this->logger->execute_live_mutation(
+				'edit_gutenberg_blocks',
+				$post_id,
+				'gutenberg:block',
+				$old_json,
+				$new_json,
+				[
+					'risk_level'    => Guard::RISK_MEDIUM,
+					'snapshot_hash' => $snapshot_hash,
+				]
+			)
 		);
 		if ( is_wp_error( $exec ) ) {
 			return $exec;
@@ -340,11 +369,100 @@ class Tool_Gutenberg_Blocks {
 		}
 
 		if ( 'core/image' === $block_name ) {
-			if ( ! array_key_exists( 'alt', $args ) ) {
-				return new \WP_Error( 'mcp_missing_param', 'alt is required for core/image.' );
+			$has_any = false;
+			if ( array_key_exists( 'alt', $args ) ) {
+				$old_payload['alt'] = (string) ( $before['alt'] ?? '' );
+				$new_payload['alt'] = sanitize_text_field( (string) $args['alt'] );
+				$has_any            = true;
 			}
-			$old_payload['alt'] = (string) ( $before['alt'] ?? '' );
-			$new_payload['alt'] = sanitize_text_field( (string) $args['alt'] );
+			if ( array_key_exists( 'caption', $args ) ) {
+				$old_payload['caption'] = (string) ( $before['caption'] ?? '' );
+				$new_payload['caption'] = Gutenberg_Service::sanitize_inline_html( (string) $args['caption'] );
+				$has_any                = true;
+			}
+			if ( ! $has_any ) {
+				return new \WP_Error( 'mcp_missing_param', 'Provide alt or caption for core/image.' );
+			}
+			return [ $old_payload, $new_payload ];
+		}
+
+		if ( 'core/list-item' === $block_name ) {
+			if ( ! array_key_exists( 'text', $args ) ) {
+				return new \WP_Error( 'mcp_missing_param', 'text is required for core/list-item.' );
+			}
+			$text = Gutenberg_Service::sanitize_inline_html( (string) $args['text'] );
+			if ( '' === $text ) {
+				return new \WP_Error( 'mcp_invalid_param', 'List item text cannot be empty.' );
+			}
+			$old_payload['text'] = (string) ( $before['text'] ?? '' );
+			$new_payload['text'] = $text;
+			return [ $old_payload, $new_payload ];
+		}
+
+		if ( 'core/quote' === $block_name ) {
+			$has_any = false;
+			if ( array_key_exists( 'text', $args ) ) {
+				if ( ! empty( $before['has_inner_blocks'] ) ) {
+					return new \WP_Error( 'mcp_quote_has_inner_blocks', 'This core/quote uses innerBlocks; edit the inner core/paragraph block directly or pass citation only.' );
+				}
+				$text = trim( wp_kses_post( (string) $args['text'] ) );
+				if ( '' === $text ) {
+					return new \WP_Error( 'mcp_invalid_param', 'Quote text cannot be empty.' );
+				}
+				$old_payload['text'] = (string) ( $before['text'] ?? '' );
+				$new_payload['text'] = $text;
+				$has_any             = true;
+			}
+			if ( array_key_exists( 'citation', $args ) ) {
+				$old_payload['citation'] = (string) ( $before['citation'] ?? '' );
+				$new_payload['citation'] = Gutenberg_Service::sanitize_inline_html( (string) $args['citation'] );
+				$has_any                 = true;
+			}
+			if ( ! $has_any ) {
+				return new \WP_Error( 'mcp_missing_param', 'Provide text or citation for core/quote.' );
+			}
+			return [ $old_payload, $new_payload ];
+		}
+
+		if ( 'core/details' === $block_name ) {
+			if ( ! array_key_exists( 'summary', $args ) ) {
+				return new \WP_Error( 'mcp_missing_param', 'summary is required for core/details.' );
+			}
+			$summary = trim( sanitize_text_field( wp_strip_all_tags( (string) $args['summary'] ) ) );
+			if ( '' === $summary ) {
+				return new \WP_Error( 'mcp_invalid_param', 'Details summary cannot be empty.' );
+			}
+			$old_payload['summary'] = (string) ( $before['summary'] ?? '' );
+			$new_payload['summary'] = $summary;
+			return [ $old_payload, $new_payload ];
+		}
+
+		if ( 'core/table' === $block_name ) {
+			if ( ! array_key_exists( 'text', $args ) ) {
+				return new \WP_Error( 'mcp_missing_param', 'text is required for core/table cell update.' );
+			}
+			if ( ! array_key_exists( 'row', $args ) || ! array_key_exists( 'col', $args ) ) {
+				return new \WP_Error( 'mcp_missing_param', 'row and col are required for core/table cell update.' );
+			}
+			$section = isset( $args['table_section'] ) ? strtolower( trim( (string) $args['table_section'] ) ) : 'body';
+			if ( ! in_array( $section, [ 'head', 'body', 'foot' ], true ) ) {
+				return new \WP_Error( 'mcp_invalid_table_section', 'table_section must be one of head, body, foot.' );
+			}
+			$row_idx  = (int) $args['row'];
+			$col_idx  = (int) $args['col'];
+			$sections = is_array( $before['sections'] ?? null ) ? $before['sections'] : [];
+			if ( $row_idx < 0 || $col_idx < 0 || ! isset( $sections[ $section ][ $row_idx ][ $col_idx ]['text'] ) ) {
+				return new \WP_Error( 'mcp_table_cell_out_of_bounds', sprintf( 'Table cell %s[%d][%d] is out of bounds.', $section, $row_idx, $col_idx ) );
+			}
+			$old_payload['table_section'] = $section;
+			$old_payload['row']           = $row_idx;
+			$old_payload['col']           = $col_idx;
+			$old_payload['text']          = (string) $sections[ $section ][ $row_idx ][ $col_idx ]['text'];
+
+			$new_payload['table_section'] = $section;
+			$new_payload['row']           = $row_idx;
+			$new_payload['col']           = $col_idx;
+			$new_payload['text']          = Gutenberg_Service::sanitize_inline_html( (string) $args['text'] );
 			return [ $old_payload, $new_payload ];
 		}
 
@@ -420,7 +538,7 @@ class Tool_Gutenberg_Blocks {
 
 		$snapshot_hash = $this->logger->compute_live_snapshot_hash( $post_id, 'gutenberg:alt_sync', $new_json );
 
-		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM ) ) {
+		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM, $post_id ) ) {
 			$log_id = $this->logger->record(
 				'edit_gutenberg_blocks',
 				$post_id,
@@ -444,16 +562,19 @@ class Tool_Gutenberg_Blocks {
 			];
 		}
 
-		$exec = $this->logger->execute_live_mutation(
-			'edit_gutenberg_blocks',
+		$exec = Atomic_Lock::with_post_lock(
 			$post_id,
-			'gutenberg:alt_sync',
-			$old_json,
-			$new_json,
-			[
-				'risk_level'    => Guard::RISK_MEDIUM,
-				'snapshot_hash' => $snapshot_hash,
-			]
+			fn() => $this->logger->execute_live_mutation(
+				'edit_gutenberg_blocks',
+				$post_id,
+				'gutenberg:alt_sync',
+				$old_json,
+				$new_json,
+				[
+					'risk_level'    => Guard::RISK_MEDIUM,
+					'snapshot_hash' => $snapshot_hash,
+				]
+			)
 		);
 		if ( is_wp_error( $exec ) ) {
 			return $exec;

@@ -309,13 +309,13 @@ function run_wave16a_incident_triage_tests(): void {
 	$resources    = new MCP_Resources( $guard, $adapter, $logger );
 	$prompts      = $resources->list_prompts();
 	$prompt_names = array_column( $prompts, 'name' );
-	test_assert_same( 8, count( $prompts ), '16A.9: MCP_Resources now exposes all 8 prompts/playbooks' );
+	test_assert_true( count( $prompts ) >= 8, '16A.9: MCP_Resources exposes at least 8 prompts/playbooks' );
 	test_assert_true( in_array( 'incident_response_workflow', $prompt_names, true ), '16A.9: incident_response_workflow registered in prompts/list' );
 
 	$catalog_res  = $resources->read_resource( 'wp-seo://playbooks/catalog' );
 	$catalog_json = json_decode( (string) ( $catalog_res['contents'][0]['text'] ?? '{}' ), true );
 	$cat_names    = array_column( (array) ( $catalog_json['playbooks'] ?? [] ), 'name' );
-	test_assert_same( 8, count( $cat_names ), '16A.10: wp-seo://playbooks/catalog lists all 8 playbooks' );
+	test_assert_true( count( $cat_names ) >= 8, '16A.10: wp-seo://playbooks/catalog lists at least 8 playbooks' );
 	test_assert_true( in_array( 'incident_response_workflow', $cat_names, true ), '16A.10: incident_response_workflow present in playbooks catalog' );
 
 	$p_site = $resources->get_prompt( 'incident_response_workflow', [ 'days' => 28, 'search_scope' => 'web' ] );

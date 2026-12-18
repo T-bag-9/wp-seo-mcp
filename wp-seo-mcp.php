@@ -2,10 +2,10 @@
 /**
  * Plugin Name: WP SEO MCP
  * Description: Standalone Model Context Protocol (MCP) server for AI-assisted WordPress SEO auditing and safe metadata management.
- * Version:     3.5.0
+ * Version:     5.4.0
  * Author:      Custom Developer
  * Requires at least: 6.0
- * Requires PHP: 8.3
+ * Requires PHP: 8.1
  * License:     GPL-2.0-or-later
  * Text Domain: wp-seo-mcp
  */
@@ -18,9 +18,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'WP_SEO_MCP_VERSION', '3.5.0' );
-define( 'WP_SEO_MCP_MIN_PHP', '8.3.0' );
-define( 'WP_SEO_MCP_DB_VERSION', '2.3.0' );
+define( 'WP_SEO_MCP_VERSION', '5.4.0' );
+define( 'WP_SEO_MCP_MIN_PHP', '8.1.0' );
+define( 'WP_SEO_MCP_DB_VERSION', '2.4.0' );
 define( 'WP_SEO_MCP_FILE', __FILE__ );
 define( 'WP_SEO_MCP_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WP_SEO_MCP_OPTION_KEY', 'wp_seo_mcp_settings' );
@@ -51,8 +51,11 @@ function get_default_settings(): array {
 		'enable_ai_bot_telemetry'     => false,
 		'enable_indexnow'             => false,
 		'indexnow_key'                => '',
+		'enable_performance_module'           => false,
+		'enable_zero_result_search_telemetry' => false,
 		'ui_mode'                     => 'simple', // simple | developer
 		'wizard_completed'            => false,
+		'allowed_custom_meta_keys'    => [],
 	];
 }
 
@@ -69,7 +72,7 @@ function get_settings(): array {
 }
 
 /**
- * بررسی سازگاری نسخه PHP با حداقل نسخه رسمی افزونه (PHP 8.3+).
+ * بررسی سازگاری نسخه PHP با حداقل نسخه رسمی افزونه (PHP 8.1+).
  */
 function is_php_version_supported( ?string $php_version = null ): bool {
 	if ( null !== $php_version ) {
@@ -85,7 +88,7 @@ function is_php_version_supported( ?string $php_version = null ): bool {
 }
 
 /**
- * نمایش هشدار مدیریتی هنگام اجرای افزونه روی نسخه PHP پایین‌تر از 8.3.
+ * نمایش هشدار مدیریتی هنگام اجرای افزونه روی نسخه PHP پایین‌تر از 8.1.
  */
 function render_php_version_notice(): void {
 	if ( function_exists( 'current_user_can' ) && ! current_user_can( 'manage_options' ) ) {
@@ -325,6 +328,26 @@ function activate_plugin( bool $network_wide = false ): void {
 ) {$charset_collate};";
 	dbDelta( $bot_hits_sql );
 
+	$snapshots_table = $wpdb->prefix . 'seo_mcp_snapshots';
+	$snapshots_sql   = "CREATE TABLE {$snapshots_table} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	snapshot_type varchar(32) NOT NULL DEFAULT '',
+	target_key varchar(191) NOT NULL DEFAULT '',
+	post_id bigint(20) unsigned NOT NULL DEFAULT 0,
+	captured_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	payload_json longtext NULL,
+	PRIMARY KEY  (id),
+	KEY type_target_time (snapshot_type,target_key,captured_at),
+	KEY captured_at (captured_at),
+	KEY post_id (post_id)
+) {$charset_collate};";
+	dbDelta( $snapshots_sql );
+
+	if ( '' !== $prev_db_ver && version_compare( $prev_db_ver, '2.4.0', '<' ) ) {
+		require_once WP_SEO_MCP_DIR . 'includes/integrations/class-snapshot-store.php';
+		( new Integrations\Snapshot_Store() )->migrate_legacy_options();
+	}
+
 	update_option( 'wp_seo_mcp_db_version', WP_SEO_MCP_DB_VERSION, true );
 	delete_option( 'wp_seo_mcp_lock_timestamps' );
 
@@ -421,20 +444,24 @@ function run_daily_retention(): array {
 		$guard    = new Security\Guard( $auth );
 		$logger   = new Security\Audit_Logger( $adapter, $auth );
 
-		$pruned_logs   = $logger->prune_old_logs( $log_days );
-		$pruned_gsc    = ( new Integrations\GSC_Store() )->prune_old_metrics( 180 );
-		$oauth_pruned  = Security\OAuth_Server::prune_expired_tokens();
-		$pruned_bots   = ( new Integrations\AI_Bot_Telemetry() )->purge_old_hits( 90 );
-		$pruned_jobs   = ( new Integrations\Bulk_Job_Runner( $guard, $adapter, $logger, $auth ) )->prune_old_jobs( 30 );
+		$pruned_logs      = $logger->prune_old_logs( $log_days );
+		$pruned_gsc       = ( new Integrations\GSC_Store() )->prune_old_metrics( 180 );
+		$oauth_pruned     = Security\OAuth_Server::prune_expired_tokens();
+		$pruned_bots      = ( new Integrations\AI_Bot_Telemetry() )->purge_old_hits( 90 );
+		$pruned_zrs       = ( new Integrations\Zero_Result_Search_Telemetry() )->prune_old( 90 );
+		$pruned_jobs      = ( new Integrations\Bulk_Job_Runner( $guard, $adapter, $logger, $auth ) )->prune_old_jobs( 30 );
+		$pruned_snapshots = ( new Integrations\Snapshot_Store() )->prune_old( 90, 30 );
 
 		return [
-			'skipped_locked'       => false,
-			'pruned_logs'          => $pruned_logs,
-			'pruned_gsc'           => $pruned_gsc,
-			'pruned_oauth_access'  => (int) ( $oauth_pruned['pruned_access'] ?? 0 ),
-			'pruned_oauth_refresh' => (int) ( $oauth_pruned['pruned_refresh'] ?? 0 ),
-			'pruned_bot_hits'      => $pruned_bots,
-			'pruned_jobs'          => $pruned_jobs,
+			'skipped_locked'             => false,
+			'pruned_logs'                => $pruned_logs,
+			'pruned_gsc'                 => $pruned_gsc,
+			'pruned_oauth_access'        => (int) ( $oauth_pruned['pruned_access'] ?? 0 ),
+			'pruned_oauth_refresh'       => (int) ( $oauth_pruned['pruned_refresh'] ?? 0 ),
+			'pruned_bot_hits'            => $pruned_bots,
+			'pruned_zero_result_searches' => $pruned_zrs,
+			'pruned_jobs'                => $pruned_jobs,
+			'pruned_snapshots'           => $pruned_snapshots,
 		];
 	} finally {
 		Security\Atomic_Lock::release( $lock_key, $lock_token );
@@ -478,6 +505,7 @@ require_once WP_SEO_MCP_DIR . 'includes/integrations/class-schema-runtime.php';
 require_once WP_SEO_MCP_DIR . 'includes/integrations/class-llms-runtime.php';
 require_once WP_SEO_MCP_DIR . 'includes/integrations/class-ai-crawler-governance.php';
 require_once WP_SEO_MCP_DIR . 'includes/integrations/class-ai-bot-telemetry.php';
+require_once WP_SEO_MCP_DIR . 'includes/integrations/class-zero-result-search-telemetry.php';
 require_once WP_SEO_MCP_DIR . 'includes/integrations/class-indexnow-client.php';
 
 /**
@@ -492,19 +520,26 @@ function load_mcp_dependencies(): void {
 
 	require_once WP_SEO_MCP_DIR . 'includes/helpers/class-elementor-dom-helper.php';
 	require_once WP_SEO_MCP_DIR . 'includes/helpers/class-main-content-extractor.php';
+	require_once WP_SEO_MCP_DIR . 'includes/helpers/class-content-quality-analyzer.php';
 	require_once WP_SEO_MCP_DIR . 'includes/mutations/interface-mutation-handler.php';
 	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-mutation-bus.php';
 	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-meta-mutation-handler.php';
 	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-controls-mutation-handler.php';
 	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-elementor-mutation-handler.php';
 	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-gutenberg-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-classic-html-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-post-core-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-custom-text-mutation-handler.php';
 	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-schema-site-mutation-handler.php';
 	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-link-redirect-mutation-handler.php';
 	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-woocommerce-mutation-handler.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-performance-mutation-handler.php';
 	require_once WP_SEO_MCP_DIR . 'includes/security/class-auth.php';
 	require_once WP_SEO_MCP_DIR . 'includes/security/class-oauth-server.php';
 	require_once WP_SEO_MCP_DIR . 'includes/security/class-guard.php';
 	require_once WP_SEO_MCP_DIR . 'includes/security/class-secret-vault.php';
+	require_once WP_SEO_MCP_DIR . 'includes/security/class-policy-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/security/class-license-manager.php';
 	require_once WP_SEO_MCP_DIR . 'includes/adapters/interface-redirect-adapter.php';
 	require_once WP_SEO_MCP_DIR . 'includes/adapters/class-rankmath-redirect-adapter.php';
 	require_once WP_SEO_MCP_DIR . 'includes/adapters/class-redirection-plugin-adapter.php';
@@ -519,19 +554,40 @@ function load_mcp_dependencies(): void {
 	require_once WP_SEO_MCP_DIR . 'includes/mcp/class-rest-controller.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-gsc-store.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-gsc-client.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-snapshot-store.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-safe-http-probe.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-regression-guard-service.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-content-decay-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-content-similarity-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-content-disposition-engine.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-incident-triage-engine.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-elementor-v2-service.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-gutenberg-service.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-classic-html-service.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-content-indexer.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-internal-link-engine.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-preflight-analyzer.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/interface-seo-data-provider.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-dataforseo-provider.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-serper-provider.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-byok-provider-manager.php';
+	require_once WP_SEO_MCP_DIR . 'includes/helpers/class-keyword-intelligence-scorer.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-keyword-intelligence-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-competitor-intelligence-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-optimization-bundle-compiler.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-entity-integrity-engine.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-bulk-job-runner.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-report-generator.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-client-approval-portal.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-webhook-dispatcher.php';
 	require_once WP_SEO_MCP_DIR . 'includes/integrations/class-woocommerce-revenue-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/performance/class-perf-server-auditor.php';
+	require_once WP_SEO_MCP_DIR . 'includes/performance/class-perf-cache-bridge.php';
+	require_once WP_SEO_MCP_DIR . 'includes/performance/class-perf-runtime-tweaks.php';
+	require_once WP_SEO_MCP_DIR . 'includes/performance/class-perf-lcp-media-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/performance/class-perf-builder-auditor.php';
+	require_once WP_SEO_MCP_DIR . 'includes/performance/class-perf-watchdog-correlator.php';
+	require_once WP_SEO_MCP_DIR . 'includes/performance/class-cloudflare-byok-client.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-audit-posts.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-links.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-update-meta.php';
@@ -549,6 +605,13 @@ function load_mcp_dependencies(): void {
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-cwv.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-seo-controls.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-gutenberg-blocks.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-classic-html.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-post-core-text.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-editable-surfaces.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-site-meta-text.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-keyword-research.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-competitor-intelligence.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-optimization-bundle.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-site-health.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-internal-links-manager.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-bulk-operations.php';
@@ -556,6 +619,9 @@ function load_mcp_dependencies(): void {
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-woocommerce-seo.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-woocommerce-manager.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-diagnose-page.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-performance-health.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-performance-manager.php';
+	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-assets-lcp.php';
 }
 
 /**
@@ -612,7 +678,11 @@ function boot_mcp_runtime( bool $force_fresh = false ): array {
 	( new Tools\Tool_CWV( $guard ) )->register( $registry );
 	( new Tools\Tool_SEO_Controls( $guard, $logger ) )->register( $registry );
 	( new Tools\Tool_Gutenberg_Blocks( $guard, $logger ) )->register( $registry );
-	( new Tools\Tool_Site_Health( $guard, $adapter, $logger, $redirect_adapter ) )->register( $registry );
+	( new Tools\Tool_Classic_HTML( $guard, $logger ) )->register( $registry );
+	( new Tools\Tool_Post_Core_Text( $guard, $logger ) )->register( $registry );
+	( new Tools\Tool_Editable_Surfaces( $guard, $adapter ) )->register( $registry );
+	( new Tools\Tool_Site_Meta_Text( $guard, $logger, $adapter ) )->register( $registry );
+	( new Tools\Tool_Site_Health( $guard, $adapter, $logger, $redirect_adapter, $indexer, $gsc_store ) )->register( $registry );
 
 	// ثبت ابزارهای Google Search Console در صورت پیکربندی (wp-config.php یا تنظیم رمزنگاری‌شده پیشخوان).
 	$report_generator   = new Integrations\Report_Generator( $guard, $adapter, $logger, $redirect_adapter, $indexer, $link_engine, $gsc_store );
@@ -626,6 +696,24 @@ function boot_mcp_runtime( bool $force_fresh = false ): array {
 		( new Tools\Tool_WooCommerce_Manager( $guard, $adapter, $logger, $redirect_adapter ) )->register( $registry );
 	}
 	( new Tools\Tool_Diagnose_Page( $adapter, $guard, $indexer, $gsc_store ) )->register( $registry );
+	$preflight_v380 = new Integrations\Preflight_Analyzer( $adapter, $guard, $indexer, $gsc_store, $redirect_adapter );
+	$rendered_v400  = new Tools\Tool_Rendered_Content( $guard, $adapter );
+	$comp_engine    = new Integrations\Competitor_Intelligence_Engine( $guard, $adapter, $rendered_v400 );
+	$kw_engine      = new Integrations\Keyword_Intelligence_Engine( $gsc_store, $indexer, $adapter, $preflight_v380, $comp_engine );
+	$byok_manager   = new Integrations\BYOK_Provider_Manager();
+	$byok_manager->register_provider( new Integrations\Serper_Provider() );
+	$byok_manager->register_provider( new Integrations\DataForSEO_Provider() );
+	$bundle_comp    = new Integrations\Optimization_Bundle_Compiler( $guard, $adapter, $logger, $preflight_v380, $approval_portal, $link_engine, $redirect_adapter );
+	( new Tools\Tool_Keyword_Research( $guard, $kw_engine, $byok_manager ) )->register( $registry );
+	( new Tools\Tool_Optimization_Bundle( $guard, $bundle_comp ) )->register( $registry );
+	( new Tools\Tool_Competitor_Intelligence( $guard, $comp_engine ) )->register( $registry );
+	( new Tools\Tool_Performance_Health( $guard, null, null, null, $logger, $gsc_store, $webhook_dispatcher ) )->register( $registry );
+	( new Tools\Tool_Performance_Manager( $guard, $logger ) )->register( $registry );
+	( new Tools\Tool_Assets_LCP( $guard ) )->register( $registry );
+
+	if ( ! empty( $settings['enable_performance_module'] ) ) {
+		Performance\Perf_Cache_Bridge::register_debounced_hooks();
+	}
 
 	if ( $gsc_client->is_configured() ) {
 		( new Tools\Tool_GSC( $gsc_client, $guard, $gsc_store ) )->register( $registry );
@@ -715,7 +803,7 @@ function boot_mcp_runtime( bool $force_fresh = false ): array {
 	do_action( 'wp_seo_mcp_register_tools', $registry, $guard, $adapter, $logger );
 
 	$abilities_bridge = new MCP\Abilities_Bridge( $registry );
-	$resources        = new MCP\MCP_Resources( $guard, $adapter, $logger, $redirect_adapter, $report_generator );
+	$resources        = new MCP\MCP_Resources( $guard, $adapter, $logger, $redirect_adapter, $report_generator, $byok_manager );
 	$handler          = new MCP\JsonRpc_Handler( $registry, $auth, $resources );
 	$controller       = new MCP\Rest_Controller( $auth, $handler );
 	$oauth_server     = new Security\OAuth_Server();
@@ -843,7 +931,14 @@ function bootstrap(): void {
 	( new Integrations\Llms_Runtime( $adapter ) )->register();
 	( new Integrations\AI_Crawler_Governance() )->register();
 	( new Integrations\AI_Bot_Telemetry() )->register();
+	( new Integrations\Zero_Result_Search_Telemetry() )->register();
 	( new Integrations\IndexNow_Client( $adapter ) )->register();
+
+	$boot_settings = get_settings();
+	if ( ! empty( $boot_settings['enable_performance_module'] ) ) {
+		require_once WP_SEO_MCP_DIR . 'includes/performance/class-perf-runtime-tweaks.php';
+		( new Performance\Perf_Runtime_Tweaks() )->register();
+	}
 
 	// هوک‌های تنبل ایندکس محتوا: فقط هنگام ذخیره یا حذف واقعی پست بارگذاری می‌شوند.
 	$lazy_indexer = static function () use ( $adapter ): Integrations\Content_Indexer {
@@ -894,6 +989,8 @@ function bootstrap(): void {
 		'wp_seo_mcp_process_webhook_outbox',
 		static function (): void {
 			require_once WP_SEO_MCP_DIR . 'includes/security/class-secret-vault.php';
+	require_once WP_SEO_MCP_DIR . 'includes/security/class-policy-engine.php';
+	require_once WP_SEO_MCP_DIR . 'includes/security/class-license-manager.php';
 			require_once WP_SEO_MCP_DIR . 'includes/integrations/class-webhook-dispatcher.php';
 			( new Integrations\Webhook_Dispatcher() )->process_outbox( 10, 6.0 );
 		}

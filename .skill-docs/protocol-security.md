@@ -1,6 +1,6 @@
 # WP SEO MCP - MCP Protocol, OAuth & Security Layer
 
-> Auto-generated on 2026-12-11 16:50:29 UTC (10 files).
+> Auto-generated on 2026-12-18 19:28:28 UTC (13 files).
 
 ## `includes/mcp/class-abilities-bridge.php` [SKELETON]
 
@@ -55,7 +55,7 @@ class JsonRpc_Handler {
 namespace WP_SEO_MCP\MCP;
 function WP_SEO_MCP\get_settings;
 class MCP_Resources {
-    public function __construct(Guard $guard, SEO_Adapter_Interface $adapter, Audit_Logger $logger, ?Redirect_Adapter_Interface $redirect_adapter = null, ?Report_Generator $report_generator = null);
+    public function __construct(Guard $guard, SEO_Adapter_Interface $adapter, Audit_Logger $logger, ?Redirect_Adapter_Interface $redirect_adapter = null, ?Report_Generator $report_generator = null, ?BYOK_Provider_Manager $byok_manager = null);
     public function list_resources(): array;
     public function read_resource(string $uri);
     public function list_prompts(): array;
@@ -90,6 +90,8 @@ namespace WP_SEO_MCP\Security;
 /** Shared owner-verified atomic lock backed strictly by MySQL {$wpdb->options}. */
 class Atomic_Lock {
     public const LOCK_TTL_SECONDS = 10;
+    /** Execute a callback under a shared per-post atomic lock (prevents lost updates across single, batch, staged, and rollback mutations). */
+    public static function with_post_lock(int $post_id, callable $callback);
     /** Acquire an owner-identified atomic lock in {$wpdb->options}. */
     public static function acquire(string $lock_key, int $ttl_sec = self::LOCK_TTL_SECONDS, int $max_wait_ms = 1500): ?string;
     /** Atomically release a lock ONLY if the stored option_value still matches the caller's exact lock_value. */
@@ -100,6 +102,61 @@ class Atomic_Lock {
     public static function commit_under_lock(string $lock_key, string $lock_value, callable $writer): bool;
     public static function flush_option_cache(string $option_key): void;
     public static function flush_transient_cache(string $transient_key): void;
+}
+```
+
+---
+
+## `includes/security/class-audit-logger.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Security;
+class Audit_Logger {
+    public const STATUS_PENDING = 'pending';
+    public const STATUS_APPLYING = 'applying';
+    public const STATUS_APPLIED = 'applied';
+    public const STATUS_APPLY_MISMATCH = 'apply_mismatch';
+    public const STATUS_REVERTING = 'reverting';
+    public const STATUS_REVERTED = 'reverted';
+    public const STATUS_REJECTED = 'rejected';
+    public const LOCK_TTL_SECONDS = 120;
+    public function __construct(SEO_Adapter_Interface $adapter, ?Auth $auth = null, ?Redirect_Adapter_Interface $redirect_adapter = null, ?Mutation_Bus $bus = null);
+    public function get_mutation_bus(): Mutation_Bus;
+    public function get_last_verification(): ?array;
+    public function verify_mutation(int $post_id, string $field_key, string $expected_new_value, ?string $pre_apply_hash = null): array;
+    public function execute_live_mutation(string $tool_name, int $post_id, string $field_key, string $old_value, string $new_value, array $meta = []);
+    public function get_table_name(): string;
+    public function record(string $tool_name, int $post_id, string $field_key, string $old_value, string $new_value, string $status = self::STATUS_APPLIED, array $meta = []): int;
+    public function find_by_idempotency_key(string $key): ?array;
+    public function get_log(int $log_id): ?array;
+    public function get_logs(int $limit = 50, string $status = '', int $offset = 0): array;
+    public function get_logs_for_post(int $post_id, int $limit = 20, string $status = self::STATUS_APPLIED): array;
+    public function get_logs_by_batch(string $batch_id, string $status = ''): array;
+    public function approve_batch(string $batch_id): array;
+    public function reject_batch(string $batch_id): array;
+    public function rollback_batch(string $batch_id, bool $force = false): array;
+    public function apply_staged(int $log_id, bool $strict_verify = false);
+    public function bulk_apply_staged(array $log_ids): array;
+    public function bulk_reject_staged(array $log_ids): array;
+    public function prune_old_logs(int $retention_days = 90): int;
+    public function compute_live_snapshot_hash(int $post_id, string $field_key, string $new_value_raw = ''): string;
+    public function is_log_stale(array $log): bool;
+    public function reject_stale_pending(int $limit = 100): array;
+    public function reject_staged(int $log_id);
+    public function rollback(int $log_id, bool $force = false);
+    public function insert_redirect(array $payload);
+    public function insert_rank_math_redirect(array $payload);
+    public function read_elementor_widget_state(int $post_id, string $widget_id, string $preferred_field = ''): ?array;
+    public function update_elementor_widget_text(int $post_id, array $payload): bool;
+    public function update_elementor_widget_link(int $post_id, array $payload): bool;
+    public function read_robots_control(int $post_id): array;
+    public function write_robots_control(int $post_id, array $directives): bool;
+    public function read_social_control(int $post_id): array;
+    public function write_social_control(int $post_id, array $payload): bool;
+    public function read_featured_image_control(int $post_id): string;
+    public function write_featured_image_control(int $post_id, string $attachment_id_str): bool;
+    public function read_taxonomy_seo(int $term_id, string $taxonomy): ?array;
+    public function write_taxonomy_seo(int $term_id, array $payload): bool;
 }
 ```
 
@@ -161,14 +218,17 @@ class Guard {
     public const RISK_LOW = 'low';
     public const RISK_MEDIUM = 'medium';
     public const RISK_HIGH = 'high';
-    public function __construct(?Auth $auth = null);
+    public function __construct(?Auth $auth = null, ?object $policy_or_legacy = null);
+    public function set_policy_engine(?Policy_Engine $policy_engine): void;
+    public function get_policy_engine(): Policy_Engine;
+    public function evaluate_policy(string $operation, int $post_id = 0, array $context = []): array;
     public function set_auth(?Auth $auth): void;
     public function is_token_authenticated(): bool;
     /** بررسی داشتن اسکوپ مشخص در توکن احرازشده یا سطح دسترسی وردپرس در فراخوانی بد... */
     public function require_scope(string $scope);
     public function get_execution_mode(): string;
     public function is_write_allowed(): bool;
-    public function should_stage_changes(string $risk = self::RISK_MEDIUM): bool;
+    public function should_stage_changes(string $risk = self::RISK_MEDIUM, int $post_id = 0): bool;
     public function is_same_site_url(string $url): bool;
     public function is_post_locked(int $post_id): bool;
     public function get_allowed_post_types(): array;
@@ -177,6 +237,47 @@ class Guard {
     public function is_page_builder_post(int $post_id): bool;
     public function assert_content_editable(int $post_id);
     public function sanitize_seo_text(string $value, int $max_length = 255): string;
+}
+```
+
+---
+
+## `includes/security/class-license-manager.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Security;
+/** 100% Offline Asymmetric Signed License Manager (zero external HTTP calls, sanction-resistant). */
+class License_Manager {
+    public const OPTION_KEY = 'wp_seo_mcp_license_state';
+    public const LOCK_KEY = '_wp_seo_mcp_lock_license_state';
+    public const VAULT_CONTEXT = 'license-v1';
+    public const TOKEN_PREFIX_ED25519 = 'WSM1';
+    public const TOKEN_PREFIX_OPENSSL = 'WSM2';
+    public const DEFAULT_PUBLIC_KEY = '2hYU3WgUZ02PuRTcL9ebLuZDC-k0DSYLd08gdg35Cc8';
+    /** Read persisted license state without making any network calls. */
+    public static function get_state(): array;
+    /** Resolve configured public key string (Ed25519 base64url or OpenSSL PEM). */
+    public static function get_public_key_raw(): string;
+    /** Compute effective display status including local_dev, domain_mismatch, expired, and invalid_signature. */
+    public static function get_effective_status(): string;
+    public static function get_current_host(): string;
+    public static function normalize_host(string $host): string;
+    public static function is_local_environment(?string $host = null): bool;
+    public static function is_enforcement_enabled(): bool;
+    /** Fast, 100% offline cryptographic license check used by Tool_Registry::execute(). */
+    public static function is_active(): bool;
+    /** Verify an offline signed license token (Ed25519 WSM1 or OpenSSL ECDSA WSM2). */
+    public static function verify_token(string $token, ?string $host = null);
+    /** Activate an offline signed license key for the current site. */
+    public static function activate(string $license_key);
+    /** Re-verify the stored encrypted license locally (zero HTTP calls). */
+    public static function validate(bool $force = false);
+    /** Remove stored license state from this site. */
+    public static function deactivate(): array;
+    /** Check whether a normalized host matches any authorized domain entry (exact, *.wildcard, or *). */
+    public static function host_matches_domains(string $host, array $domains): bool;
+    public static function base64url_encode(string $data): string;
+    public static function base64url_decode(string $data);
 }
 ```
 
@@ -234,6 +335,25 @@ class OAuth_Server {
     public static function get_token_stats(): array;
     /** پاکسازی تمام Access/Refresh Tokenهای منقضی یا دارای Grace منقضی‌شده. */
     public static function prune_expired_tokens(): array;
+}
+```
+
+---
+
+## `includes/security/class-policy-engine.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Security;
+class Policy_Engine {
+    public const OPTION_KEY = 'wp_seo_mcp_policies';
+    public static function get_default_policies(): array;
+    public function get_policies(): array;
+    public function save_policies(array $input): array;
+    public function is_post_protected(int $post_id): bool;
+    /** Deterministic PHP-enforced policy evaluation for AI write operations. */
+    public function evaluate(string $operation, int $post_id = 0, array $context = []): array;
+    /** Human- and machine-readable policy summary for wp-seo://seo/config. */
+    public function get_summary(): array;
 }
 ```
 

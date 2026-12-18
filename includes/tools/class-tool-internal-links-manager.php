@@ -247,7 +247,7 @@ class Tool_Internal_Links_Manager {
 		$new_json      = (string) wp_json_encode( $new_payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 		$snapshot_hash = $this->logger->compute_live_snapshot_hash( $source_post_id, 'link:insert', $new_json );
 
-		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM ) ) {
+		if ( $this->guard->should_stage_changes( Guard::RISK_MEDIUM, $source_post_id ) ) {
 			$log_id = $this->logger->record(
 				'manage_internal_links',
 				$source_post_id,

@@ -11,6 +11,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 if ( ! defined( 'WP_SEO_MCP_TEST_MODE' ) ) {
 	define( 'WP_SEO_MCP_TEST_MODE', true );
 }
+if ( ! defined( 'WP_SEO_MCP_LICENSE_ENFORCE' ) ) {
+	define( 'WP_SEO_MCP_LICENSE_ENFORCE', false );
+}
 if ( ! defined( 'ARRAY_A' ) ) {
 	define( 'ARRAY_A', 'ARRAY_A' );
 }
@@ -38,6 +41,8 @@ $GLOBALS['wp_test_http_calls']      = [];
 $GLOBALS['wp_test_revisions']       = [];
 $GLOBALS['wp_test_actions']         = [];
 $GLOBALS['wp_test_filters']         = [];
+$GLOBALS['wp_test_nav_menus']       = [];
+$GLOBALS['wp_test_nav_menu_items']  = [];
 $GLOBALS['wp_test_stats']           = [
 	'passed'   => 0,
 	'failed'   => 0,
@@ -152,6 +157,11 @@ if ( ! class_exists( 'WP_Query' ) ) {
 					}
 				}
 				$matched[] = $post;
+			}
+
+			if ( ! empty( $args['orderby'] ) && 'ID' === strtoupper( (string) $args['orderby'] ) ) {
+				$desc = 'DESC' === strtoupper( (string) ( $args['order'] ?? 'DESC' ) );
+				usort( $matched, static fn( WP_Post $a, WP_Post $b ): int => $desc ? ( $b->ID <=> $a->ID ) : ( $a->ID <=> $b->ID ) );
 			}
 
 			$this->found_posts   = count( $matched );
@@ -282,6 +292,7 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 			'wp_seo_mcp_jobs'                 => [],
 			'wp_seo_mcp_gsc_metrics'          => [],
 			'wp_seo_mcp_bot_hits'             => [],
+			'wp_seo_mcp_snapshots'            => [],
 		];
 		private array $auto_inc = [
 			'wp_seo_mcp_logs'           => 0,
@@ -292,6 +303,7 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 			'wp_seo_mcp_jobs'           => 0,
 			'wp_seo_mcp_gsc_metrics'    => 0,
 			'wp_seo_mcp_bot_hits'       => 0,
+			'wp_seo_mcp_snapshots'      => 0,
 		];
 		public array $last_ddl = [];
 		public array $queries_log = [];
@@ -312,6 +324,7 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 				'wp_seo_mcp_jobs'                 => [],
 				'wp_seo_mcp_gsc_metrics'          => [],
 				'wp_seo_mcp_bot_hits'             => [],
+				'wp_seo_mcp_snapshots'            => [],
 			];
 			$this->auto_inc  = [
 				'wp_seo_mcp_logs'           => 0,
@@ -322,6 +335,7 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 				'wp_seo_mcp_jobs'           => 0,
 				'wp_seo_mcp_gsc_metrics'    => 0,
 				'wp_seo_mcp_bot_hits'       => 0,
+				'wp_seo_mcp_snapshots'      => 0,
 			];
 			$this->last_ddl  = [];
 		}
@@ -417,7 +431,7 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 		public function get_var( string $query ) {
 			$this->queries_log[] = $query;
 			if ( preg_match( "/SHOW TABLES LIKE '([^']+)'/i", $query, $m ) ) {
-				$t = stripslashes( $m[1] );
+				$t = str_replace( '\\_', '_', stripslashes( $m[1] ) );
 				return isset( $this->tables[ $t ] ) ? $t : null;
 			}
 			if ( preg_match( "/SELECT id FROM\s+([a-zA-Z0-9_]+)\s+WHERE\s+status\s*=\s*'([^']+)'\s+AND\s*\(match_url\s*=\s*'([^']+)'\s+OR\s+url\s*=\s*'([^']+)'\s+OR\s+url\s*=\s*'([^']+)'\s+OR\s+url\s*=\s*'([^']+)'\)/i", $query, $m ) ) {
@@ -475,10 +489,97 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 					? (string) $GLOBALS['wp_test_options'][ $opt_name ]
 					: null;
 			}
+			if ( preg_match( "/SELECT COUNT\(\*\) FROM wp_options WHERE option_name LIKE '([^']+)' AND CAST\(option_value AS UNSIGNED\) > 0 AND CAST\(option_value AS UNSIGNED\) < (\d+)/i", $query, $m ) ) {
+				$now = (int) $m[2];
+				$cnt = 0;
+				foreach ( ( $GLOBALS['wp_test_options'] ?? [] ) as $k => $v ) {
+					if ( 0 === strpos( (string) $k, '_transient_timeout_' ) && is_numeric( $v ) && (int) $v > 0 && (int) $v < $now ) {
+						$cnt++;
+					}
+				}
+				return $cnt;
+			}
+			if ( preg_match( "/SELECT COUNT\(\*\) FROM wp_posts WHERE post_type = 'revision'/i", $query ) ) {
+				$cnt = 0;
+				foreach ( ( $GLOBALS['wp_test_posts'] ?? [] ) as $p ) {
+					if ( $p instanceof WP_Post && 'revision' === $p->post_type ) {
+						$cnt++;
+					}
+				}
+				return $cnt;
+			}
+			if ( preg_match( "/SELECT COUNT\(\*\) FROM wp_posts WHERE post_status = 'trash'/i", $query ) ) {
+				$cnt = 0;
+				foreach ( ( $GLOBALS['wp_test_posts'] ?? [] ) as $p ) {
+					if ( $p instanceof WP_Post && 'trash' === $p->post_status ) {
+						$cnt++;
+					}
+				}
+				return $cnt;
+			}
+			if ( preg_match( "/SELECT COUNT\(\*\) FROM wp_postmeta pm LEFT JOIN wp_posts p ON p\.ID = pm\.post_id WHERE p\.ID IS NULL/i", $query ) ) {
+				$cnt = 0;
+				foreach ( ( $GLOBALS['wp_test_post_meta'] ?? [] ) as $pid => $meta ) {
+					if ( ! isset( $GLOBALS['wp_test_posts'][ (int) $pid ] ) && is_array( $meta ) ) {
+						$cnt += count( $meta );
+					}
+				}
+				return $cnt;
+			}
+			if ( preg_match( "/SELECT COUNT\(\*\) FROM wp_actionscheduler_actions WHERE status = 'in-progress' AND last_attempt_gmt < '([^']+)'/i", $query, $m ) ) {
+				$cutoff = stripslashes( $m[1] );
+				$cnt    = 0;
+				foreach ( ( $this->tables['wp_actionscheduler_actions'] ?? [] ) as $row ) {
+					if ( is_array( $row ) && 'in-progress' === ( $row['status'] ?? '' ) && (string) ( $row['last_attempt_gmt'] ?? '' ) < $cutoff ) {
+						$cnt++;
+					}
+				}
+				return $cnt;
+			}
+			if ( preg_match( "/SELECT COUNT\(\*\) FROM wp_posts WHERE post_type = 'product_variation' AND post_status = 'publish' AND post_parent = (\d+)/i", $query, $m ) ) {
+				$parent_id = (int) $m[1];
+				if ( isset( $GLOBALS['wp_test_variation_counts'][ $parent_id ] ) ) {
+					return (int) $GLOBALS['wp_test_variation_counts'][ $parent_id ];
+				}
+				$cnt = 0;
+				foreach ( ( $GLOBALS['wp_test_posts'] ?? [] ) as $p ) {
+					if ( $p instanceof WP_Post && 'product_variation' === $p->post_type && 'publish' === $p->post_status && (int) $p->post_parent === $parent_id ) {
+						$cnt++;
+					}
+				}
+				return $cnt;
+			}
+			if ( preg_match( "/SELECT COUNT\(\*\) FROM wp_woocommerce_sessions WHERE session_expiry < (\d+)/i", $query, $m ) ) {
+				$now = (int) $m[1];
+				$cnt = 0;
+				foreach ( ( $this->tables['wp_woocommerce_sessions'] ?? [] ) as $row ) {
+					if ( is_array( $row ) && (int) ( $row['session_expiry'] ?? 0 ) < $now ) {
+						$cnt++;
+					}
+				}
+				return $cnt;
+			}
+			if ( preg_match( "/SELECT COUNT\(\*\) FROM wp_actionscheduler_logs/i", $query ) ) {
+				return count( $this->tables['wp_actionscheduler_logs'] ?? [] );
+			}
 			return null;
 		}
 
 		public function get_row( string $query, string $output = 'OBJECT' ) {
+			if ( preg_match( "/SELECT COUNT\(\*\) AS total_rows, COALESCE\(SUM\(LENGTH\(meta_value\)\), 0\) AS total_bytes FROM wp_postmeta WHERE meta_key = '([^']+)'/i", $query, $m ) ) {
+				$mk    = stripslashes( $m[1] );
+				$rows  = 0;
+				$bytes = 0;
+				foreach ( ( $GLOBALS['wp_test_post_meta'] ?? [] ) as $meta ) {
+					if ( is_array( $meta ) && array_key_exists( $mk, $meta ) ) {
+						$raw = is_string( $meta[ $mk ] ) ? $meta[ $mk ] : (string) wp_json_encode( $meta[ $mk ] );
+						$rows++;
+						$bytes += strlen( $raw );
+					}
+				}
+				$res = [ 'total_rows' => $rows, 'total_bytes' => $bytes ];
+				return 'ARRAY_A' === $output ? $res : (object) $res;
+			}
 			if ( preg_match( '/SELECT COUNT\(\*\) AS total_rows.*?FROM\s+([a-zA-Z0-9_]+)/is', $query, $m ) ) {
 				$table     = $m[1];
 				$rows      = $this->tables[ $table ] ?? [];
@@ -587,6 +688,24 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 				}
 				return null;
 			}
+			if ( preg_match( "/SELECT COUNT\(\*\) AS total_count, COALESCE\(SUM\(LENGTH\(option_value\)\), 0\) AS total_bytes FROM wp_options WHERE autoload IN/i", $query ) ) {
+				$non_autoload = $GLOBALS['wp_test_non_autoload_options'] ?? [];
+				$count        = 0;
+				$bytes        = 0;
+				foreach ( ( $GLOBALS['wp_test_options'] ?? [] ) as $k => $v ) {
+					if ( isset( $non_autoload[ (string) $k ] ) ) {
+						continue;
+					}
+					$raw    = is_string( $v ) ? $v : (string) wp_json_encode( $v );
+					$count++;
+					$bytes += strlen( $raw );
+				}
+				$row = [
+					'total_count' => $count,
+					'total_bytes' => $bytes,
+				];
+				return 'ARRAY_A' === $output ? $row : (object) $row;
+			}
 			return null;
 		}
 
@@ -602,10 +721,135 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 				}
 				return $res;
 			}
+			if ( preg_match( "/SELECT product_id FROM wp_wc_product_meta_lookup WHERE product_id IN \(([^)]+)\)/i", $query, $m ) ) {
+				$wanted = array_flip( array_map( 'intval', explode( ',', $m[1] ) ) );
+				$res    = [];
+				foreach ( ( $this->tables['wp_wc_product_meta_lookup'] ?? [] ) as $r ) {
+					$pid = (int) ( $r['product_id'] ?? 0 );
+					if ( $pid > 0 && isset( $wanted[ $pid ] ) ) {
+						$res[] = $pid;
+					}
+				}
+				return $res;
+			}
 			return [];
 		}
 
 		public function get_results( string $query, string $output = 'OBJECT' ): array {
+			if ( false !== stripos( $query, '_wc_order_attribution_source_type' ) ) {
+				$is_hpos = false !== stripos( $query, 'wp_wc_orders' );
+				$lookup  = $this->tables['wp_wc_order_product_lookup'] ?? [];
+				$cutoff  = '';
+				if ( preg_match( "/l\.date_created\s*>=\s*'([^']+)'/i", $query, $dm ) ) {
+					$cutoff = stripslashes( $dm[1] );
+				}
+				$filter_pid = 0;
+				if ( preg_match( '/l\.product_id\s*=\s*(\d+)/i', $query, $pm ) ) {
+					$filter_pid = (int) $pm[1];
+				}
+				$valid_orders = [];
+				if ( $is_hpos ) {
+					$orders_tbl = $this->tables['wp_wc_orders'] ?? [];
+					$meta_tbl   = $this->tables['wp_wc_orders_meta'] ?? [];
+					$meta_by_o  = [];
+					foreach ( $meta_tbl as $mr ) {
+						$oid = (int) ( $mr['order_id'] ?? 0 );
+						if ( $oid > 0 ) {
+							$meta_by_o[ $oid ][ (string) ( $mr['meta_key'] ?? '' ) ] = (string) ( $mr['meta_value'] ?? '' );
+						}
+					}
+					foreach ( $orders_tbl as $orow ) {
+						$oid = (int) ( $orow['id'] ?? 0 );
+						$st  = (string) ( $orow['status'] ?? '' );
+						if ( $oid > 0 && in_array( $st, [ 'wc-completed', 'wc-processing' ], true ) && 'organic' === ( $meta_by_o[ $oid ]['_wc_order_attribution_source_type'] ?? '' ) ) {
+							$valid_orders[ $oid ] = (string) ( $meta_by_o[ $oid ]['_wc_order_attribution_utm_source'] ?? 'unknown' );
+						}
+					}
+				} else {
+					foreach ( ( $GLOBALS['wp_test_posts'] ?? [] ) as $oid => $op ) {
+						if ( $op instanceof WP_Post && 'shop_order' === $op->post_type && in_array( $op->post_status, [ 'wc-completed', 'wc-processing' ], true ) ) {
+							$om = $GLOBALS['wp_test_post_meta'][ (int) $oid ] ?? [];
+							if ( 'organic' === ( $om['_wc_order_attribution_source_type'] ?? '' ) ) {
+								$valid_orders[ (int) $oid ] = (string) ( $om['_wc_order_attribution_utm_source'] ?? 'unknown' );
+							}
+						}
+					}
+				}
+				$out = [];
+				foreach ( $lookup as $lr ) {
+					$oid = (int) ( $lr['order_id'] ?? 0 );
+					$pid = (int) ( $lr['product_id'] ?? 0 );
+					$dt  = (string) ( $lr['date_created'] ?? '' );
+					if ( ! isset( $valid_orders[ $oid ] ) ) {
+						continue;
+					}
+					if ( $filter_pid > 0 && $pid !== $filter_pid ) {
+						continue;
+					}
+					if ( '' !== $cutoff && '' !== $dt && $dt < $cutoff ) {
+						continue;
+					}
+					$out[] = [
+						'order_id'            => $oid,
+						'product_id'          => $pid,
+						'product_net_revenue' => (float) ( $lr['product_net_revenue'] ?? 0.0 ),
+						'product_qty'         => (int) ( $lr['product_qty'] ?? 0 ),
+						'utm_source'          => $valid_orders[ $oid ],
+					];
+				}
+				return 'ARRAY_A' === $output ? $out : array_map( static fn( array $r ) => (object) $r, $out );
+			}
+			if ( preg_match( "/SELECT post_id, LENGTH\(meta_value\) AS size_bytes FROM wp_postmeta WHERE meta_key = '([^']+)' ORDER BY size_bytes DESC LIMIT (\d+)/i", $query, $m ) ) {
+				$mk    = stripslashes( $m[1] );
+				$limit = max( 1, (int) $m[2] );
+				$rows  = [];
+				foreach ( ( $GLOBALS['wp_test_post_meta'] ?? [] ) as $pid => $meta ) {
+					if ( is_array( $meta ) && array_key_exists( $mk, $meta ) ) {
+						$raw    = is_string( $meta[ $mk ] ) ? $meta[ $mk ] : (string) wp_json_encode( $meta[ $mk ] );
+						$rows[] = [ 'post_id' => (int) $pid, 'size_bytes' => strlen( $raw ) ];
+					}
+				}
+				usort( $rows, static fn( array $a, array $b ): int => $b['size_bytes'] <=> $a['size_bytes'] );
+				$rows = array_slice( $rows, 0, $limit );
+				return 'ARRAY_A' === $output ? $rows : array_map( static fn( array $r ) => (object) $r, $rows );
+			}
+			if ( preg_match( "/SELECT option_name, LENGTH\(option_value\) AS size_bytes, autoload FROM wp_options WHERE autoload IN .*? LIMIT (\d+)/i", $query, $m ) ) {
+				$limit        = max( 1, (int) $m[1] );
+				$non_autoload = $GLOBALS['wp_test_non_autoload_options'] ?? [];
+				$rows         = [];
+				foreach ( ( $GLOBALS['wp_test_options'] ?? [] ) as $k => $v ) {
+					if ( isset( $non_autoload[ (string) $k ] ) ) {
+						continue;
+					}
+					$raw    = is_string( $v ) ? $v : (string) wp_json_encode( $v );
+					$rows[] = [
+						'option_name' => (string) $k,
+						'size_bytes'  => strlen( $raw ),
+						'autoload'    => 'yes',
+					];
+				}
+				usort( $rows, static fn( array $a, array $b ): int => $b['size_bytes'] <=> $a['size_bytes'] );
+				$rows = array_slice( $rows, 0, $limit );
+				return 'ARRAY_A' === $output ? $rows : array_map( static fn( array $r ) => (object) $r, $rows );
+			}
+			if ( false !== stripos( $query, 'information_schema.TABLES' ) ) {
+				$rows = $this->tables['__information_schema_tables'] ?? [];
+				return 'ARRAY_A' === $output ? $rows : array_map( static fn( array $r ) => (object) $r, $rows );
+			}
+			if ( preg_match( "/SELECT status, COUNT\(\*\) AS cnt FROM wp_actionscheduler_actions GROUP BY status/i", $query ) ) {
+				$counts = [];
+				foreach ( ( $this->tables['wp_actionscheduler_actions'] ?? [] ) as $r ) {
+					if ( is_array( $r ) ) {
+						$st = (string) ( $r['status'] ?? '' );
+						$counts[ $st ] = ( $counts[ $st ] ?? 0 ) + 1;
+					}
+				}
+				$rows = [];
+				foreach ( $counts as $st => $cnt ) {
+					$rows[] = [ 'status' => $st, 'cnt' => $cnt ];
+				}
+				return 'ARRAY_A' === $output ? $rows : array_map( static fn( array $r ) => (object) $r, $rows );
+			}
 			if ( preg_match( "/FROM\s+wp_wc_order_product_lookup\s+l\s+INNER\s+JOIN\s+(wp_wc_orders|wp_posts)\s+(o|p)/i", $query, $m ) ) {
 				$join_table = $m[1];
 				$lookup     = $this->tables['wp_wc_order_product_lookup'] ?? [];
@@ -696,6 +940,33 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 				}
 				return $out;
 			}
+			if ( preg_match( '/^SELECT\s+(.+?)\s+FROM\s+wp_seo_mcp_index\s+WHERE\s+post_id\s*>\s*(\d+)\s+ORDER BY\s+post_id\s+ASC\s+LIMIT\s+(\d+)/i', trim( $query ), $m ) ) {
+				$cols_raw = trim( $m[1] );
+				$after_id = (int) $m[2];
+				$limit    = max( 1, (int) $m[3] );
+				$want_all = '*' === $cols_raw;
+				$cols     = $want_all ? [] : array_map( 'trim', explode( ',', $cols_raw ) );
+				$rows     = [];
+				foreach ( ( $this->tables['wp_seo_mcp_index'] ?? [] ) as $r ) {
+					if ( ! is_array( $r ) || (int) ( $r['post_id'] ?? 0 ) <= $after_id ) {
+						continue;
+					}
+					if ( $want_all ) {
+						$rows[] = $r;
+					} else {
+						$proj = [];
+						foreach ( $cols as $c ) {
+							if ( array_key_exists( $c, $r ) ) {
+								$proj[ $c ] = $r[ $c ];
+							}
+						}
+						$rows[] = $proj;
+					}
+				}
+				usort( $rows, static fn( array $a, array $b ): int => (int) ( $a['post_id'] ?? 0 ) <=> (int) ( $b['post_id'] ?? 0 ) );
+				$rows = array_slice( $rows, 0, $limit );
+				return 'ARRAY_A' === $output ? $rows : array_map( static fn( array $r ) => (object) $r, $rows );
+			}
 			if ( preg_match( "/SELECT meta_key, meta_value FROM wp_postmeta WHERE post_id = (\d+) AND meta_key LIKE '([^']+)'/i", $query, $m ) ) {
 				$pid    = (int) $m[1];
 				$prefix = rtrim( str_replace( '\\_', '_', stripslashes( $m[2] ) ), '%' );
@@ -784,6 +1055,14 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 				if ( preg_match( "/hit_date\s*>=\s*'([^']+)'/i", $rest, $hdm ) ) {
 					$hd   = stripslashes( $hdm[1] );
 					$rows = array_values( array_filter( $rows, static fn( $r ) => (string) ( $r['hit_date'] ?? '' ) >= $hd ) );
+				}
+				if ( preg_match( "/snapshot_type\s*=\s*'([^']+)'/i", $rest, $stm ) ) {
+					$st_val = stripslashes( $stm[1] );
+					$rows   = array_values( array_filter( $rows, static fn( $r ) => (string) ( $r['snapshot_type'] ?? '' ) === $st_val ) );
+				}
+				if ( preg_match( "/target_key\s*=\s*'([^']+)'/i", $rest, $tkm ) ) {
+					$tk_val = stripslashes( $tkm[1] );
+					$rows   = array_values( array_filter( $rows, static fn( $r ) => (string) ( $r['target_key'] ?? '' ) === $tk_val ) );
 				}
 				if ( preg_match( "/sources\s+LIKE\s+'([^']+)'/i", $rest, $lkm ) ) {
 					$needle = str_replace( [ '\_', '\%', '\\\\' ], [ '_', '%', '\\' ], trim( stripslashes( $lkm[1] ), '%' ) );
@@ -888,6 +1167,15 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 				if ( preg_match( '/ORDER BY hit_date DESC/i', $rest ) ) {
 					usort( $rows, static fn( $a, $b ) => strcmp( (string) ( $b['hit_date'] ?? '' ), (string) ( $a['hit_date'] ?? '' ) ) );
 				}
+				if ( preg_match( '/ORDER BY captured_at DESC(?:,\s*id DESC)?/i', $rest ) ) {
+					usort(
+						$rows,
+						static function ( $a, $b ): int {
+							$c = strcmp( (string) ( $b['captured_at'] ?? '' ), (string) ( $a['captured_at'] ?? '' ) );
+							return 0 !== $c ? $c : ( (int) ( $b['id'] ?? 0 ) <=> (int) ( $a['id'] ?? 0 ) );
+						}
+					);
+				}
 				if ( preg_match( '/ORDER BY id DESC/i', $rest ) ) {
 					usort( $rows, static fn( $a, $b ) => (int) $b['id'] <=> (int) $a['id'] );
 				}
@@ -905,6 +1193,67 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 
 		public function query( string $query ) {
 			$this->queries_log[] = $query;
+			if ( preg_match( "/DELETE FROM wp_options WHERE option_name LIKE '([^']+)' AND CAST\(option_value AS UNSIGNED\) > 0 AND CAST\(option_value AS UNSIGNED\) < (\d+) LIMIT (\d+)/i", $query, $m ) ) {
+				$now   = (int) $m[2];
+				$limit = max( 1, (int) $m[3] );
+				$del   = 0;
+				foreach ( array_keys( $GLOBALS['wp_test_options'] ?? [] ) as $k ) {
+					if ( $del >= $limit ) {
+						break;
+					}
+					$v = $GLOBALS['wp_test_options'][ $k ];
+					if ( 0 === strpos( (string) $k, '_transient_timeout_' ) && is_numeric( $v ) && (int) $v > 0 && (int) $v < $now ) {
+						unset( $GLOBALS['wp_test_options'][ $k ] );
+						$del++;
+					}
+				}
+				return $del;
+			}
+			if ( preg_match( "/DELETE FROM wp_woocommerce_sessions WHERE session_expiry < (\d+) LIMIT (\d+)/i", $query, $m ) ) {
+				$now   = (int) $m[1];
+				$limit = max( 1, (int) $m[2] );
+				$del   = 0;
+				foreach ( ( $this->tables['wp_woocommerce_sessions'] ?? [] ) as $idx => $row ) {
+					if ( $del >= $limit ) {
+						break;
+					}
+					if ( is_array( $row ) && (int) ( $row['session_expiry'] ?? 0 ) < $now ) {
+						unset( $this->tables['wp_woocommerce_sessions'][ $idx ] );
+						$del++;
+					}
+				}
+				return $del;
+			}
+			if ( preg_match( "/DELETE FROM wp_posts WHERE post_type = 'revision' LIMIT (\d+)/i", $query, $m ) ) {
+				$limit = max( 1, (int) $m[1] );
+				$del   = 0;
+				foreach ( ( $GLOBALS['wp_test_posts'] ?? [] ) as $pid => $p ) {
+					if ( $del >= $limit ) {
+						break;
+					}
+					if ( $p instanceof WP_Post && 'revision' === $p->post_type ) {
+						unset( $GLOBALS['wp_test_posts'][ $pid ] );
+						$del++;
+					}
+				}
+				return $del;
+			}
+			if ( preg_match( "/DELETE pm FROM wp_postmeta pm LEFT JOIN wp_posts p ON p\.ID = pm\.post_id WHERE p\.ID IS NULL LIMIT (\d+)/i", $query, $m ) ) {
+				$limit = max( 1, (int) $m[1] );
+				$del   = 0;
+				foreach ( ( $GLOBALS['wp_test_post_meta'] ?? [] ) as $pid => $meta ) {
+					if ( ! isset( $GLOBALS['wp_test_posts'][ (int) $pid ] ) && is_array( $meta ) ) {
+						foreach ( array_keys( $meta ) as $mk ) {
+							if ( $del >= $limit ) {
+								break 2;
+							}
+							unset( $GLOBALS['wp_test_post_meta'][ $pid ][ $mk ] );
+							$del++;
+						}
+					}
+				}
+				return $del;
+			}
 			if ( preg_match( "/UPDATE\s+([a-zA-Z0-9_]+)\s+SET\s+status\s*=\s*'([^']+)',\s*locked_at\s*=\s*'([^']+)'\s+WHERE\s+id\s*=\s*(\d+)\s+AND\s*\(\s*status\s*=\s*'([^']+)'\s+OR\s*\(\s*status\s*=\s*'([^']+)'\s+AND\s+locked_at\s+IS\s+NOT\s+NULL\s+AND\s+locked_at\s*<=\s*'([^']+)'\s*\)\s*\)/is", $query, $m ) ) {
 				$table        = $m[1];
 				$lock_status  = stripslashes( $m[2] );
@@ -1065,6 +1414,17 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 				}
 				return $deleted;
 			}
+			if ( preg_match( "/DELETE FROM\s+wp_seo_mcp_snapshots\s+WHERE\s+captured_at\s*<\s*'([^']+)'/i", $query, $m ) ) {
+				$cutoff  = stripslashes( $m[1] );
+				$deleted = 0;
+				foreach ( ( $this->tables['wp_seo_mcp_snapshots'] ?? [] ) as $k => $row ) {
+					if ( (string) ( $row['captured_at'] ?? '' ) < $cutoff ) {
+						unset( $this->tables['wp_seo_mcp_snapshots'][ $k ] );
+						$deleted++;
+					}
+				}
+				return $deleted;
+			}
 			if ( preg_match( "/INSERT IGNORE INTO\s+wp_options\s*\(option_name,\s*option_value,\s*autoload\)\s*VALUES\s*\('([^']+)',\s*'([^']*)',\s*'[^']*'\)/i", $query, $m ) ) {
 				$opt_name = stripslashes( $m[1] );
 				$opt_val  = stripslashes( $m[2] );
@@ -1148,6 +1508,20 @@ function plugin_dir_path( string $file ): string {
 }
 function add_action( string $hook, $cb, int $prio = 10, int $args = 1 ): void {
 	$GLOBALS['wp_test_actions'][ $hook ][] = [ $cb, $prio, $args ];
+}
+function remove_action( string $hook, $cb, int $prio = 10 ): bool {
+	if ( empty( $GLOBALS['wp_test_actions'][ $hook ] ) ) {
+		return false;
+	}
+	$removed = false;
+	foreach ( $GLOBALS['wp_test_actions'][ $hook ] as $idx => $entry ) {
+		if ( $entry[0] === $cb && (int) $entry[1] === $prio ) {
+			unset( $GLOBALS['wp_test_actions'][ $hook ][ $idx ] );
+			$removed = true;
+		}
+	}
+	$GLOBALS['wp_test_actions'][ $hook ] = array_values( $GLOBALS['wp_test_actions'][ $hook ] );
+	return $removed;
 }
 function has_action( string $hook, $cb = false ) {
 	if ( empty( $GLOBALS['wp_test_actions'][ $hook ] ) ) {
@@ -1314,8 +1688,23 @@ function sanitize_text_field( string $str ): string {
 function sanitize_textarea_field( string $str ): string {
 	return trim( strip_tags( $str ) );
 }
+function wp_kses( string $content, $allowed_html ): string {
+	$tags = is_array( $allowed_html ) ? array_keys( $allowed_html ) : [];
+	if ( empty( $tags ) ) {
+		return strip_tags( $content );
+	}
+	$allow_str = '<' . implode( '><', $tags ) . '>';
+	$clean     = strip_tags( $content, $allow_str );
+	$clean     = (string) preg_replace( '/\s+on[a-z]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i', '', $clean );
+	return $clean;
+}
 function wp_kses_post( string $str ): string {
-	return strip_tags( $str, '<a><strong><em><p><br><ul><ol><li><span><h1><h2><h3><h4><h5><h6>' );
+	$clean = strip_tags(
+		$str,
+		'<a><strong><b><em><i><u><s><p><br><ul><ol><li><span><h1><h2><h3><h4><h5><h6><div><code><pre><button><table><thead><tbody><tr><td><th><blockquote>'
+	);
+	$clean = str_replace( [ '<br/>', '<br />' ], '<br />', $clean );
+	return $clean;
 }
 function wp_strip_all_tags( string $text, bool $remove_breaks = false ): string {
 	$text = (string) preg_replace( '@<(script|style)[^>]*?>.*?</\1>@si', '', $text );
@@ -1329,10 +1718,11 @@ function esc_url_raw( string $url ): string {
 	if ( '' === $url ) {
 		return '';
 	}
-	if ( 0 === stripos( $url, 'javascript:' ) || 0 === stripos( $url, 'data:' ) ) {
+	$url_no_ctrl = (string) preg_replace( '/[\x00-\x1F\x7F]+/', '', $url );
+	if ( 0 === stripos( $url_no_ctrl, 'javascript:' ) || 0 === stripos( $url_no_ctrl, 'data:' ) || 0 === stripos( $url_no_ctrl, 'vbscript:' ) ) {
 		return '';
 	}
-	return str_replace( [ ' ', "\r", "\n", "\t", '"', "'", '<', '>' ], [ '%20', '', '', '', '', '', '', '' ], $url );
+	return str_replace( [ ' ', '"', "'", '<', '>' ], [ '%20', '', '', '', '' ], $url_no_ctrl );
 }
 function esc_html( string $text ): string {
 	return htmlspecialchars( $text, ENT_QUOTES, 'UTF-8' );
@@ -1489,6 +1879,9 @@ function wp_get_attachment_metadata( int $id ) {
 	return $GLOBALS['wp_test_post_meta'][ $id ]['_wp_attachment_metadata'] ?? [];
 }
 function get_attached_file( int $id ): string {
+	if ( isset( $GLOBALS['wp_test_attached_files'][ $id ] ) ) {
+		return (string) $GLOBALS['wp_test_attached_files'][ $id ];
+	}
 	return '/tmp/img-' . $id . '.webp';
 }
 function wp_basename( string $path ): string {
@@ -1568,26 +1961,46 @@ if ( ! function_exists( 'wp_salt' ) ) {
 	}
 }
 function wp_safe_remote_get( string $url, array $args = [] ) {
-	$GLOBALS['wp_test_http_calls'][] = [ 'method' => 'GET_SAFE', 'url' => $url, 'args' => $args ];
+	$GLOBALS['wp_test_http_calls'][] = [
+		'method'              => 'GET_SAFE',
+		'url'                 => $url,
+		'args'                => $args,
+		'http_api_curl_hooks' => count( $GLOBALS['wp_test_actions']['http_api_curl'] ?? [] ),
+	];
 	return ! empty( $GLOBALS['wp_test_http_queue'] )
 		? array_shift( $GLOBALS['wp_test_http_queue'] )
 		: new WP_Error( 'no_mock', 'No HTTP mock queued.' );
 }
 function wp_remote_get( string $url, array $args = [] ) {
-	$GLOBALS['wp_test_http_calls'][] = [ 'method' => 'GET', 'url' => $url, 'args' => $args ];
+	$GLOBALS['wp_test_http_calls'][] = [
+		'method'             => 'GET',
+		'url'                => $url,
+		'args'               => $args,
+		'http_api_curl_hooks' => count( $GLOBALS['wp_test_actions']['http_api_curl'] ?? [] ),
+	];
 	return ! empty( $GLOBALS['wp_test_http_queue'] )
 		? array_shift( $GLOBALS['wp_test_http_queue'] )
 		: new WP_Error( 'no_mock', 'No HTTP mock queued.' );
 }
 function wp_remote_post( string $url, array $args = [] ) {
-	$GLOBALS['wp_test_http_calls'][] = [ 'method' => 'POST', 'url' => $url, 'args' => $args ];
+	$GLOBALS['wp_test_http_calls'][] = [
+		'method'              => 'POST',
+		'url'                 => $url,
+		'args'                => $args,
+		'http_api_curl_hooks' => count( $GLOBALS['wp_test_actions']['http_api_curl'] ?? [] ),
+	];
 	return ! empty( $GLOBALS['wp_test_http_queue'] )
 		? array_shift( $GLOBALS['wp_test_http_queue'] )
 		: new WP_Error( 'no_mock', 'No HTTP mock queued.' );
 }
 if ( ! function_exists( 'wp_safe_remote_post' ) ) {
 	function wp_safe_remote_post( string $url, array $args = [] ) {
-		$GLOBALS['wp_test_http_calls'][] = [ 'method' => 'POST_SAFE', 'url' => $url, 'args' => $args ];
+		$GLOBALS['wp_test_http_calls'][] = [
+			'method'              => 'POST_SAFE',
+			'url'                 => $url,
+			'args'                => $args,
+			'http_api_curl_hooks' => count( $GLOBALS['wp_test_actions']['http_api_curl'] ?? [] ),
+		];
 		return ! empty( $GLOBALS['wp_test_http_queue'] )
 			? array_shift( $GLOBALS['wp_test_http_queue'] )
 			: new WP_Error( 'no_mock', 'No HTTP mock queued.' );
@@ -1595,6 +2008,9 @@ if ( ! function_exists( 'wp_safe_remote_post' ) ) {
 }
 function wp_remote_retrieve_response_code( $res ): int {
 	return is_array( $res ) ? (int) ( $res['response']['code'] ?? 200 ) : 0;
+}
+function wp_remote_retrieve_headers( $res ): array {
+	return is_array( $res ) ? (array) ( $res['headers'] ?? [] ) : [];
 }
 function wp_remote_retrieve_body( $res ): string {
 	return is_array( $res ) ? (string) ( $res['body'] ?? '' ) : '';
@@ -1998,6 +2414,19 @@ spl_autoload_register(
 		}
 	}
 );
+
+if ( ! function_exists( 'wp_get_nav_menus' ) ) {
+	function wp_get_nav_menus( array $args = [] ): array {
+		return is_array( $GLOBALS['wp_test_nav_menus'] ?? null ) ? $GLOBALS['wp_test_nav_menus'] : [];
+	}
+}
+
+if ( ! function_exists( 'wp_get_nav_menu_items' ) ) {
+	function wp_get_nav_menu_items( $menu, array $args = [] ) {
+		$mid = is_object( $menu ) ? (int) ( $menu->term_id ?? 0 ) : (int) $menu;
+		return is_array( $GLOBALS['wp_test_nav_menu_items'][ $mid ] ?? null ) ? $GLOBALS['wp_test_nav_menu_items'][ $mid ] : [];
+	}
+}
 
 // Load plugin entry once for all tests.
 require_once dirname( __DIR__ ) . '/wp-seo-mcp.php';

@@ -1,6 +1,6 @@
 # WP SEO MCP - Admin Settings & Preview Renderer
 
-> Auto-generated on 2026-12-11 16:50:29 UTC (2 files).
+> Auto-generated on 2026-12-18 19:28:28 UTC (2 files).
 
 ## `admin/class-settings-page.php` [SKELETON]
 
@@ -14,6 +14,10 @@ class Settings_Page {
     public function render_page(): void;
     public function handle_toggle_ui_mode(): void;
     public function handle_complete_wizard(): void;
+    /** شناسایی پست‌تایپ‌های ساختاری شناخته‌شده قالب‌ها/گوتنبرگ (مانند cms_block وو�... */
+    public static function get_structural_opt_in_post_types(array $public_types = []): array;
+    /** فیلتر کردن لیست پست‌تایپ‌های انتخاب‌شده فقط به پست‌تایپ‌های عمومی ثبت‌... */
+    public static function filter_valid_post_types(array $raw_types, array $fallback = [ 'post' ]): array;
     public function handle_skip_wizard(): void;
     public function handle_save_crawler_policy(): void;
     public function handle_register_webhook(): void;
@@ -36,6 +40,14 @@ class Settings_Page {
     public function handle_reject_stale(): void;
     public function handle_revoke_oauth_client(): void;
     public function handle_prune_oauth(): void;
+    public function handle_activate_license(): void;
+    public function handle_recheck_license(): void;
+    public function handle_deactivate_license(): void;
+    public function handle_save_serper(): void;
+    public function handle_delete_serper(): void;
+    public function handle_save_dataforseo(): void;
+    public function handle_delete_dataforseo(): void;
+    public function handle_export_keywords(): void;
 }
 ```
 
@@ -52,5 +64,9 @@ class Admin_Preview_Renderer {
     public static function render_serp_preview(string $title, string $description, string $url = '', ?string $dir = null): string;
     /** رندر پیش‌نمایش Diff قبل و بعد (امن در برابر XSS؛ پشتیبانی از رشته و آرایه/JSON). */
     public static function render_diff($before, $after): string;
+    /** رندر جدول Diff چندردیفه برای تغییرات گروهی ویجت‌های المنتور (elementor:widget_batch). */
+    public static function render_widget_batch_diff($before, $after): string;
+    /** رندر جدول Diff چندردیفه برای تغییرات گروهی Classic HTML (classic_html:batch). */
+    public static function render_classic_html_batch_diff($before, $after): string;
 }
 ```

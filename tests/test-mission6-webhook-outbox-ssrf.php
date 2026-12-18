@@ -101,6 +101,7 @@ function run_mission6_webhook_outbox_ssrf_tests(): void {
 		$bl_res = $sh_tool->handle( [ 'action' => 'check_broken_links', 'post_id' => 6001 ] );
 		test_assert_same( 1, count( $GLOBALS['wp_test_http_calls'] ), 'M6.15: Redirect hop to private IPv6 host is NOT followed (1 HTTP call only)' );
 		test_assert_same( 0, (int) ( $GLOBALS['wp_test_http_calls'][0]['args']['redirection'] ?? -1 ), 'M6.16: probe_url_status disables automatic WP redirection (redirection=0)' );
+		test_assert_same( 1, (int) ( $GLOBALS['wp_test_http_calls'][0]['http_api_curl_hooks'] ?? 0 ), 'M6.16b: probe_url_status pins DNS via http_api_curl during probe' );
 		test_assert_same( 'ssrf_blocked', $bl_res['broken_links'][0]['error_class'] ?? '', 'M6.17: Unsafe redirect hop classified as ssrf_blocked' );
 
 		// =====================================================================
@@ -169,6 +170,52 @@ function run_mission6_webhook_outbox_ssrf_tests(): void {
 		$uninstall_src = (string) file_get_contents( WP_SEO_MCP_DIR . 'uninstall.php' );
 		test_assert_true( str_contains( $uninstall_src, 'wp_seo_mcp_webhook_outbox' ), 'M6.35: uninstall.php deletes wp_seo_mcp_webhook_outbox' );
 		test_assert_true( str_contains( $uninstall_src, 'wp_seo_mcp_process_webhook_outbox' ), 'M6.36: uninstall.php clears webhook outbox cron hook' );
+
+		// =====================================================================
+		// 4. DNS Pinning (CURLOPT_RESOLVE) Anti-DNS-Rebinding Protection
+		// =====================================================================
+		$resolved_dual = Webhook_Dispatcher::resolve_safe_public_url( 'https://public.hub.test:8443/events', true );
+		test_assert_true( is_array( $resolved_dual ), 'M6.37: resolve_safe_public_url resolves public dual-stack host with custom port' );
+		test_assert_same(
+			[ 'public.hub.test:8443:93.184.216.34,[2606:2800:220:1:248:1893:25c8:1946]' ],
+			$resolved_dual['resolve_entries'] ?? [],
+			'M6.38: resolve_entries formats IPv4 and bracketed IPv6 for CURLOPT_RESOLVE'
+		);
+
+		// Simulate DNS rebinding: 1st lookup returns public IP, 2nd lookup returns 127.0.0.1.
+		$rebind_calls = 0;
+		Webhook_Dispatcher::set_dns_resolver(
+			static function ( string $host ) use ( &$rebind_calls ): array {
+				if ( 'rebind.attacker.test' === $host ) {
+					$rebind_calls++;
+					return 1 === $rebind_calls ? [ '93.184.216.34' ] : [ '127.0.0.1' ];
+				}
+				return [ '93.184.216.34' ];
+			}
+		);
+		$wh_rebind = $webhooks->register_webhook( 'https://rebind.attacker.test/hook', [ 'webhook.test' ], 'Rebind Test', 'ag_rb' );
+		test_assert_true( is_array( $wh_rebind ) && ! is_wp_error( $wh_rebind ), 'M6.39: Initial registration passes while DNS returns public IP' );
+		$wh_rebind_id = (string) ( $wh_rebind['webhook']['id'] ?? '' );
+
+		// Reset counter to test dispatch_event: 1st resolve (during dispatch) gets public IP, pins it, and cleans up http_api_curl.
+		$rebind_calls                  = 0;
+		$GLOBALS['wp_test_http_calls'] = [];
+		$GLOBALS['wp_test_http_queue'] = [ [ 'response' => [ 'code' => 200 ], 'body' => '{"ok":true}' ] ];
+		$hooks_before                  = count( $GLOBALS['wp_test_actions']['http_api_curl'] ?? [] );
+		$ping_res                      = $webhooks->send_test_ping( $wh_rebind_id );
+		$hooks_after                   = count( $GLOBALS['wp_test_actions']['http_api_curl'] ?? [] );
+
+		test_assert_same( 1, $ping_res['succeeded'] ?? 0, 'M6.40: Webhook delivery succeeds with pinned public IP' );
+		test_assert_same( 1, $rebind_calls, 'M6.41: DNS resolved only once during dispatch (no second lookup before HTTP)' );
+		test_assert_same( [ 'rebind.attacker.test:443:93.184.216.34' ], Webhook_Dispatcher::get_last_pinned_resolve(), 'M6.42: CURLOPT_RESOLVE pinned validated public IP 93.184.216.34' );
+		test_assert_same( 1, (int) ( $GLOBALS['wp_test_http_calls'][0]['http_api_curl_hooks'] ?? 0 ) - $hooks_before, 'M6.43: http_api_curl pinning hook was active during wp_safe_remote_post' );
+		test_assert_same( $hooks_before, $hooks_after, 'M6.44: http_api_curl hook cleanly removed in finally after delivery' );
+
+		// Second dispatch hits rebound 127.0.0.1 and is blocked before any HTTP call.
+		$GLOBALS['wp_test_http_calls'] = [];
+		$ping_rebound                  = $webhooks->send_test_ping( $wh_rebind_id );
+		test_assert_same( 'blocked_ssrf', $ping_rebound['deliveries'][0]['status'] ?? '', 'M6.45: Rebound DNS to 127.0.0.1 is blocked as blocked_ssrf' );
+		test_assert_same( 0, count( $GLOBALS['wp_test_http_calls'] ), 'M6.46: Zero HTTP calls executed when DNS resolves to 127.0.0.1' );
 	} finally {
 		Webhook_Dispatcher::set_dns_resolver( null );
 		$GLOBALS['wp_test_filters'] = [];

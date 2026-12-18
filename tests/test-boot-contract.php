@@ -106,7 +106,12 @@ function run_boot_contract_tests(): void {
 	test_assert_true( ! $captured_registry->has( 'get_search_console_data' ), 'boot_mcp_runtime() skips GSC tools when GSC is not configured' );
 
 	$base_defs = $captured_registry->get_definitions();
-	test_assert_same( 21, count( $base_defs ), 'boot_mcp_runtime() registers 21 core MCP tools when GSC and WooCommerce are inactive' );
+	test_assert_true( $captured_registry->has( 'edit_classic_html_text' ), 'boot_mcp_runtime() registers edit_classic_html_text successfully' );
+	test_assert_true( $captured_registry->has( 'inspect_editable_surfaces' ), 'boot_mcp_runtime() registers inspect_editable_surfaces successfully' );
+	test_assert_true( $captured_registry->has( 'edit_site_and_meta_text' ), 'boot_mcp_runtime() registers edit_site_and_meta_text successfully' );
+	test_assert_true( $captured_registry->has( 'research_keywords' ), 'boot_mcp_runtime() registers research_keywords successfully' );
+	test_assert_true( $captured_registry->has( 'compile_optimization_bundle' ), 'boot_mcp_runtime() registers compile_optimization_bundle successfully' );
+	test_assert_same( 31, count( $base_defs ), 'boot_mcp_runtime() registers 31 core MCP tools when GSC and WooCommerce are inactive' );
 
 	$sa_json = (string) wp_json_encode(
 		[
@@ -144,7 +149,7 @@ function run_boot_contract_tests(): void {
 
 	$all_defs     = $captured_registry->get_definitions();
 	$valid_scopes = [ 'read_only', 'meta_write', 'content_write', 'technical_admin' ];
-	test_assert_same( 25, count( $all_defs ), 'boot_mcp_runtime() registers all 25 MCP tools when GSC and WooCommerce are active' );
+	test_assert_same( 35, count( $all_defs ), 'boot_mcp_runtime() registers all 35 MCP tools when GSC and WooCommerce are active' );
 
 	foreach ( $all_defs as $def ) {
 		$tname = (string) ( $def['name'] ?? '' );
@@ -343,7 +348,7 @@ function run_boot_contract_tests(): void {
 	// =========================================================================
 	$GLOBALS['wpdb']->last_ddl = [];
 	\WP_SEO_MCP\activate_plugin();
-	test_assert_same( 5, count( $GLOBALS['wpdb']->last_ddl ), 'activate_plugin() generates 5 table DDLs' );
+	test_assert_same( 6, count( $GLOBALS['wpdb']->last_ddl ), 'activate_plugin() generates 6 table DDLs' );
 
 	foreach ( $GLOBALS['wpdb']->last_ddl as $ddl ) {
 		// Map column => varchar length (if varchar).

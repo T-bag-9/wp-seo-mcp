@@ -88,5 +88,5 @@ function run_mission10_multisite_policy_tests(): void {
 	test_assert_same( 1, $GLOBALS['wp_test_current_blog_id'], 'M10.19: uninstall.php restores current blog ID cleanly' );
 	test_assert_same( false, get_option( 'wp_seo_mcp_settings', false ), 'M10.20: uninstall.php removes plugin options' );
 	$drop_queries = array_filter( $GLOBALS['wpdb']->queries_log, static fn( $q ): bool => str_starts_with( (string) $q, 'DROP TABLE IF EXISTS' ) );
-	test_assert_same( 15, count( $drop_queries ), 'M10.21: uninstall.php drops all 5 tables across all 3 Multisite blogs (15 DROP statements)' );
+	test_assert_same( 18, count( $drop_queries ), 'M10.21: uninstall.php drops all 6 tables across all 3 Multisite blogs (18 DROP statements)' );
 }

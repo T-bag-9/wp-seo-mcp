@@ -319,6 +319,8 @@ class OAuth_Server {
 			'grant_types'                => array_values( array_unique( $grant_types ) ),
 			'response_types'             => [ 'code' ],
 			'token_endpoint_auth_method' => $auth_method,
+			'registration_source'        => 'dcr',
+			'verified'                   => false,
 			'created_at'                 => $issued_at,
 		];
 
@@ -487,15 +489,19 @@ class OAuth_Server {
 			$auth_req_id,
 			$client_id,
 			$resolved_scopes,
-			$scope_was_omitted
+			$scope_was_omitted,
+			$redirect_uri
 		);
 
 		return new WP_REST_Response(
 			$html,
 			200,
 			[
-				'Content-Type'  => 'text/html; charset=utf-8',
-				'Cache-Control' => 'no-store',
+				'Content-Type'            => 'text/html; charset=utf-8',
+				'Cache-Control'           => 'no-store',
+				'X-Frame-Options'         => 'DENY',
+				'Content-Security-Policy' => "frame-ancestors 'none'",
+				'Referrer-Policy'         => 'no-referrer',
 			]
 		);
 	}
@@ -1529,12 +1535,25 @@ class OAuth_Server {
 		string $auth_req_id,
 		string $client_id,
 		array $resolved_scopes = [ 'read_only' ],
-		bool $scope_was_omitted = false
+		bool $scope_was_omitted = false,
+		string $redirect_uri = ''
 	): string {
-		$site_name   = function_exists( 'get_bloginfo' ) ? (string) get_bloginfo( 'name' ) : 'WordPress';
-		$client_name = (string) ( $client['client_name'] ?? 'MCP Client' );
-		$nonce       = function_exists( 'wp_create_nonce' ) ? wp_create_nonce( 'wp_seo_mcp_oauth_consent_' . $auth_req_id ) : 'test-nonce';
-		$action_url  = rest_url( self::REST_NAMESPACE . '/oauth/authorize' );
+		$site_name          = function_exists( 'get_bloginfo' ) ? (string) get_bloginfo( 'name' ) : 'WordPress';
+		$client_name        = (string) ( $client['client_name'] ?? 'MCP Client' );
+		$effective_redirect = '' !== trim( $redirect_uri )
+			? trim( $redirect_uri )
+			: (string) ( ( is_array( $client['redirect_uris'] ?? null ) && ! empty( $client['redirect_uris'] ) ) ? $client['redirect_uris'][0] : '' );
+		$redirect_host      = '' !== $effective_redirect ? (string) wp_parse_url( $effective_redirect, PHP_URL_HOST ) : '';
+		$redirect_port      = '' !== $effective_redirect ? wp_parse_url( $effective_redirect, PHP_URL_PORT ) : null;
+		$redirect_display   = '' !== $redirect_host
+			? ( $redirect_host . ( is_int( $redirect_port ) ? ':' . $redirect_port : '' ) )
+			: '(unknown host)';
+		$is_unverified_dcr  = empty( $client['verified'] ) && 'manual' !== (string) ( $client['registration_source'] ?? 'dcr' );
+		$dcr_badge_html     = $is_unverified_dcr
+			? '<div class="dcr-badge">Unverified Client (Dynamic Registration — DCR)</div>'
+			: '';
+		$nonce              = function_exists( 'wp_create_nonce' ) ? wp_create_nonce( 'wp_seo_mcp_oauth_consent_' . $auth_req_id ) : 'test-nonce';
+		$action_url         = rest_url( self::REST_NAMESPACE . '/oauth/authorize' );
 
 		$scope_descriptions = [
 			'read_only'       => 'Read-only SEO audits, site health reports, and Search Console metrics',
@@ -1574,6 +1593,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
 h1{font-size:20px;margin:0 0 12px;}
 p{font-size:14px;line-height:1.5;color:#50575e;}
 .meta{background:#f6f7f7;border-radius:6px;padding:12px 14px;margin:16px 0;font-size:13px;}
+.dcr-badge{display:inline-block;background:#fcf0f1;color:#8a2424;border:1px solid #f0b8b8;border-radius:4px;padding:4px 8px;font-size:12px;font-weight:600;margin-bottom:12px;}
+.redirect-box{background:#fff8e5;border:1px solid #f0c33c;border-radius:6px;padding:10px 12px;margin:12px 0;font-size:13px;color:#3c2f00;}
+.redirect-box code{word-break:break-all;font-weight:600;}
+.phishing-warn{font-size:12px;margin:6px 0 0;color:#6c5400;}
 .scope-note{font-size:12px;margin:8px 0;color:#50575e;}
 .scope-row{display:flex;gap:8px;align-items:flex-start;margin:8px 0;font-size:13px;line-height:1.4;cursor:pointer;}
 .actions{display:flex;gap:12px;margin-top:20px;}
@@ -1585,7 +1608,13 @@ button{flex:1;padding:10px 16px;border-radius:6px;font-size:14px;font-weight:600
 <body>
 <div class="card">
 <h1>Authorize MCP Client</h1>
+' . $dcr_badge_html . '
 <p><strong>' . esc_html( $client_name ) . '</strong> is requesting access to <strong>' . esc_html( $site_name ) . '</strong> via WP SEO MCP.</p>
+<div class="redirect-box">
+<div><strong>Redirect Domain:</strong> <code class="redirect-host">' . esc_html( $redirect_display ) . '</code></div>
+<div style="margin-top:4px;"><strong>Redirect URI:</strong> <code class="redirect-uri">' . esc_html( $effective_redirect ) . '</code></div>
+<p class="phishing-warn">Verify that you recognize and trust the redirect domain above. Client names are self-declared and can be spoofed.</p>
+</div>
 <form method="post" action="' . esc_url( $action_url ) . '">
 <div class="meta">
 <div><strong>Client ID:</strong> <code>' . esc_html( $client_id ) . '</code></div>

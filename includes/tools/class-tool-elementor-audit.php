@@ -9,6 +9,7 @@ use WP_Query;
 use WP_SEO_MCP\Integrations\Elementor_V2_Service;
 use WP_SEO_MCP\MCP\Finding_Formatter;
 use WP_SEO_MCP\MCP\Tool_Registry;
+use WP_SEO_MCP\Performance\Perf_Builder_Auditor;
 use WP_SEO_MCP\Security\Guard;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -30,18 +31,29 @@ class Tool_Elementor_Audit {
 	public function register( Tool_Registry $registry ): void {
 		$registry->register(
 			'audit_elementor_page_weight',
-			'Read-only audit of Elementor pages (_elementor_data): counts widgets, nesting depth, sections/containers, detects heavy images (>300KB), and optionally extracts clean heading/text snapshots.',
+			'Read-only Elementor, WoodMart, heavy embed, and template performance auditor (_elementor_data, _elementor_css bloat, widget breakdown, container ratio, Aparat/YouTube/Maps/chat diagnostics, and CWV template matrix).',
 			[
 				'type'       => 'object',
 				'properties' => [
 					'action'                => [
 						'type'        => 'string',
-						'enum'        => [ 'audit_weight', 'template_impact' ],
-						'description' => 'Operation: audit_weight (default) or template_impact (blast radius of elementor_library templates).',
+						'enum'        => [ 'audit_weight', 'template_impact', 'builder_perf_deep', 'elementor_css_bloat', 'woodmart_audit', 'heavy_embeds', 'template_matrix' ],
+						'description' => 'Operation: audit_weight (default), template_impact, builder_perf_deep, elementor_css_bloat, woodmart_audit, heavy_embeds, or template_matrix.',
 					],
 					'post_id'               => [
 						'type'        => 'integer',
-						'description' => 'Optional specific Elementor post/page ID (for audit_weight).',
+						'description' => 'Optional specific Elementor post/page ID (for audit_weight, builder_perf_deep, or heavy_embeds).',
+					],
+					'url'                   => [
+						'type'        => 'string',
+						'description' => 'Optional same-site URL for heavy_embeds.',
+					],
+					'top_limit'             => [
+						'type'        => 'integer',
+						'minimum'     => 1,
+						'maximum'     => 30,
+						'default'     => 15,
+						'description' => 'Top offending posts to return for elementor_css_bloat (1..30, default 15).',
 					],
 					'template_id'           => [
 						'type'        => 'integer',
@@ -78,6 +90,22 @@ class Tool_Elementor_Audit {
 				(int) ( $args['template_id'] ?? 0 ),
 				(int) ( $args['limit'] ?? 30 )
 			);
+		}
+		if ( in_array( $action, [ 'builder_perf_deep', 'elementor_css_bloat', 'woodmart_audit', 'heavy_embeds', 'template_matrix' ], true ) ) {
+			$auditor = new Perf_Builder_Auditor( $this->guard );
+			switch ( $action ) {
+				case 'builder_perf_deep':
+					return $auditor->audit_elementor_deep( (int) ( $args['post_id'] ?? 0 ), (int) ( $args['limit'] ?? 10 ) );
+				case 'elementor_css_bloat':
+					return $auditor->audit_elementor_css_bloat( (int) ( $args['top_limit'] ?? 15 ) );
+				case 'woodmart_audit':
+					return $auditor->audit_woodmart_performance();
+				case 'heavy_embeds':
+					$url = isset( $args['url'] ) && is_string( $args['url'] ) ? trim( $args['url'] ) : '';
+					return $auditor->audit_heavy_embeds( (int) ( $args['post_id'] ?? 0 ), $url );
+				case 'template_matrix':
+					return $auditor->audit_template_performance( (int) ( $args['limit'] ?? 50 ) );
+			}
 		}
 
 		$is_single        = ! empty( $args['post_id'] );

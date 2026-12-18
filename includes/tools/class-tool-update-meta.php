@@ -122,7 +122,7 @@ class Tool_Update_Meta {
 			);
 		}
 
-		$is_staging = $this->guard->should_stage_changes();
+		$is_staging = $this->guard->should_stage_changes( Guard::RISK_MEDIUM, $post->ID );
 		$changes    = [];
 
 		foreach ( $updates as $field => $new_value ) {

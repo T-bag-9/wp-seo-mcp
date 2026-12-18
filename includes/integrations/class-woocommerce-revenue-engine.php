@@ -8,6 +8,7 @@ use WP_Post;
 use WP_Query;
 use WP_SEO_MCP\Adapters\Native_Adapter;
 use WP_SEO_MCP\Adapters\SEO_Adapter_Interface;
+use WP_SEO_MCP\Helpers\Keyword_Intelligence_Scorer;
 use WP_SEO_MCP\Helpers\Path_Normalizer;
 use WP_SEO_MCP\MCP\Finding_Formatter;
 use WP_SEO_MCP\Security\Guard;
@@ -627,5 +628,617 @@ class WooCommerce_Revenue_Engine {
 			'ctr_percent' => $imp > 0 ? round( ( $clk / $imp ) * 100.0, 2 ) : 0.0,
 			'position'    => round( $ps / $pw, 1 ),
 		];
+	}
+
+	/**
+	 * v5.0.0 Wave 1: Inventory × Search Demand & Out-of-Stock Lifecycle Intelligence.
+	 *
+	 * @param array<string, mixed> $args
+	 * @return array<string, mixed>|WP_Error
+	 */
+	public function analyze_inventory_demand_lifecycle( array $args = [] ) {
+		$started_at      = microtime( true );
+		$time_budget_sec = isset( $args['time_budget_sec'] ) ? max( 0.5, min( 15.0, (float) $args['time_budget_sec'] ) ) : 5.0;
+		$product_id      = absint( $args['product_id'] ?? 0 );
+		$days            = max( 7, min( 180, (int) ( $args['days'] ?? 30 ) ) );
+		$limit           = max( 1, min( 50, (int) ( $args['limit'] ?? 20 ) ) );
+
+		$end_date   = gmdate( 'Y-m-d', strtotime( '-1 day' ) );
+		$start_date = gmdate( 'Y-m-d', strtotime( sprintf( '-%d days', $days ) ) );
+
+		$sales_fetch  = $this->fetch_woocommerce_sales( $days, $product_id, max( 60, $limit * 3 ) );
+		$sales_by_pid = $sales_fetch['by_product_id'];
+
+		$gsc_fetch  = $this->fetch_local_gsc_product_metrics( $start_date, $end_date, $product_id );
+		$gsc_by_pid = $gsc_fetch['by_product_id'];
+		$gsc_by_url = $gsc_fetch['by_path'];
+
+		$all_products = $this->collect_published_products( $product_id, max( 50, $limit * 2 ) );
+		if ( is_wp_error( $all_products ) ) {
+			return $all_products;
+		}
+
+		// Pre-index in-stock products for fast catalog-aware replacement matching.
+		$instock_pool = [];
+		foreach ( $all_products as $p ) {
+			$pid_cand = (int) $p->ID;
+			$st       = (string) get_post_meta( $pid_cand, '_stock_status', true );
+			if ( 'outofstock' !== $st ) {
+				$an             = Keyword_Intelligence_Scorer::analyze_keyword( (string) $p->post_title );
+				$instock_pool[] = [
+					'product_id' => $pid_cand,
+					'title'      => (string) $p->post_title,
+					'url_path'   => Path_Normalizer::normalize_path( (string) get_permalink( $pid_cand ) ),
+					'tokens'     => $an['canonical_tokens'],
+					'canon'      => $an['canonical_keyword'],
+					'cats'       => $this->get_post_term_ids_safe( $pid_cand, 'product_cat' ),
+					'brands'     => $this->get_post_term_ids_safe( $pid_cand, 'product_brand' ),
+					'price'      => (float) get_post_meta( $pid_cand, '_price', true ),
+				];
+			}
+		}
+
+		$items            = [];
+		$findings         = [];
+		$budget_exhausted = false;
+
+		foreach ( array_slice( $all_products, 0, $limit ) as $post ) {
+			if ( ( microtime( true ) - $started_at ) >= $time_budget_sec ) {
+				$budget_exhausted = true;
+				break;
+			}
+
+			$pid      = (int) $post->ID;
+			$url_path = Path_Normalizer::normalize_path( (string) get_permalink( $pid ) );
+			if ( '' === $url_path || '/' === $url_path ) {
+				$url_path = '/' . ltrim( (string) $post->post_name, '/' );
+			}
+
+			$stock_status = (string) get_post_meta( $pid, '_stock_status', true );
+			if ( '' === $stock_status ) {
+				$stock_status = 'instock';
+			}
+			$raw_qty   = get_post_meta( $pid, '_stock', true );
+			$stock_qty = '' !== (string) $raw_qty && is_numeric( $raw_qty ) ? (int) $raw_qty : null;
+			$backorder = (string) get_post_meta( $pid, '_backorders', true );
+
+			$gsc_row = $gsc_by_pid[ $pid ] ?? ( $gsc_by_url[ $url_path ] ?? [ 'clicks' => 0, 'impressions' => 0, 'position' => 0.0 ] );
+			$imp     = (int) ( $gsc_row['impressions'] ?? 0 );
+			$clk     = (int) ( $gsc_row['clicks'] ?? 0 );
+			$pos     = (float) ( $gsc_row['position'] ?? 0.0 );
+
+			$sale_row   = $sales_by_pid[ $pid ] ?? [ 'units' => 0, 'revenue' => 0.0 ];
+			$units_sold = (int) ( $sale_row['units'] ?? 0 );
+			$revenue    = round( (float) ( $sale_row['revenue'] ?? 0.0 ), 2 );
+
+			$replacements = [];
+			if ( 'outofstock' === $stock_status ) {
+				$p_an     = Keyword_Intelligence_Scorer::analyze_keyword( (string) $post->post_title );
+				$p_cats   = $this->get_post_term_ids_safe( $pid, 'product_cat' );
+				$p_brands = $this->get_post_term_ids_safe( $pid, 'product_brand' );
+				$p_price  = (float) get_post_meta( $pid, '_price', true );
+
+				foreach ( $instock_pool as $cand ) {
+					if ( $cand['product_id'] === $pid ) {
+						continue;
+					}
+					$title_sim = Keyword_Intelligence_Scorer::hybrid_similarity(
+						$p_an['canonical_tokens'],
+						$p_an['canonical_keyword'],
+						$cand['tokens'],
+						$cand['canon']
+					);
+
+					$shared_cats   = array_intersect( $p_cats, $cand['cats'] );
+					$shared_brands = array_intersect( $p_brands, $cand['brands'] );
+					$has_cats      = ! empty( $p_cats ) && ! empty( $cand['cats'] );
+					$has_brands    = ! empty( $p_brands ) && ! empty( $cand['brands'] );
+					$has_price     = $p_price > 0.0 && $cand['price'] > 0.0;
+
+					$cat_score   = $has_cats ? ( count( $shared_cats ) / max( 1, count( array_unique( array_merge( $p_cats, $cand['cats'] ) ) ) ) ) : 0.0;
+					$brand_score = $has_brands ? ( ! empty( $shared_brands ) ? 1.0 : 0.0 ) : 0.0;
+					$price_score = 0.0;
+					if ( $has_price ) {
+						$ratio_diff = abs( $cand['price'] - $p_price ) / max( 0.01, $p_price );
+						if ( $ratio_diff <= 0.30 ) {
+							$price_score = 1.0;
+						} elseif ( $ratio_diff <= 0.60 ) {
+							$price_score = 0.5;
+						}
+					}
+
+					$w_sum = 0.55
+						+ ( $has_cats ? 0.20 : 0.0 )
+						+ ( $has_brands ? 0.10 : 0.0 )
+						+ ( $has_price ? 0.15 : 0.0 );
+					$score = (
+						( 0.55 * $title_sim )
+						+ ( $has_cats ? 0.20 * $cat_score : 0.0 )
+						+ ( $has_brands ? 0.10 * $brand_score : 0.0 )
+						+ ( $has_price ? 0.15 * $price_score : 0.0 )
+					) / $w_sum;
+
+					if ( $score >= 0.35 ) {
+						$replacements[] = [
+							'product_id'      => $cand['product_id'],
+							'title'           => $cand['title'],
+							'url_path'        => $cand['url_path'],
+							'similarity'      => round( $score, 2 ),
+							'match_breakdown' => [
+								'title_similarity'  => round( $title_sim, 2 ),
+								'shared_categories' => count( $shared_cats ),
+								'shared_brand'      => ! empty( $shared_brands ),
+								'price_proximity'   => round( $price_score, 2 ),
+							],
+						];
+					}
+				}
+				usort( $replacements, static fn( array $a, array $b ): int => $b['similarity'] <=> $a['similarity'] );
+				$replacements = array_slice( $replacements, 0, 3 );
+			}
+
+			$decision     = 'monitor';
+			$oos_strategy = null;
+			$reason_codes = [];
+
+			if ( 'outofstock' === $stock_status ) {
+				$reason_codes[] = 'OUT_OF_STOCK';
+				if ( $imp >= 100 || $units_sold >= 3 ) {
+					$reason_codes[] = $imp >= 100 ? 'HIGH_SEARCH_DEMAND' : 'RECENT_COMMERCIAL_VALUE';
+					if ( ! empty( $replacements ) ) {
+						$decision       = 'show_replacement_and_retain';
+						$oos_strategy   = 'keep_index';
+						$reason_codes[] = 'REPLACEMENT_AVAILABLE';
+					} else {
+						$decision     = 'retain_temporarily';
+						$oos_strategy = 'keep_index';
+					}
+				} else {
+					$reason_codes[] = 'LOW_DEMAND_AND_SALES';
+					if ( ! empty( $replacements ) ) {
+						$decision       = 'redirect_301_to_replacement';
+						$oos_strategy   = 'redirect_301';
+						$reason_codes[] = 'REPLACEMENT_AVAILABLE';
+					} else {
+						$decision     = 'consider_410_or_archive';
+						$oos_strategy = 'gone_410';
+					}
+				}
+			} elseif ( null !== $stock_qty && $stock_qty <= 3 && $imp >= 200 ) {
+				$decision     = 'low_stock_pause_promo';
+				$reason_codes = [ 'LOW_STOCK', 'HIGH_SEARCH_DEMAND' ];
+			} elseif ( $imp >= 100 && $units_sold > 0 ) {
+				$decision     = 'scale_seo_and_internal_links';
+				$reason_codes = [ 'IN_STOCK', 'PROVEN_DEMAND_AND_SALES' ];
+			}
+
+			$items[] = [
+				'product_id'             => $pid,
+				'title'                  => (string) $post->post_title,
+				'url_path'               => $url_path,
+				'signals'                => [
+					'search_demand' => [
+						'impressions' => $imp,
+						'clicks'      => $clk,
+						'position'    => $pos,
+					],
+					'inventory'     => [
+						'stock_status'   => $stock_status,
+						'stock_quantity' => $stock_qty,
+						'backorders'     => $backorder,
+					],
+					'commercial'    => [
+						'units_sold' => $units_sold,
+						'revenue'    => $revenue,
+					],
+				],
+				'replacement_candidates' => $replacements,
+				'recommendation'         => [
+					'decision'     => $decision,
+					'oos_strategy' => $oos_strategy,
+					'reason_codes' => $reason_codes,
+				],
+			];
+
+			if ( 'monitor' !== $decision && 'scale_seo_and_internal_links' !== $decision ) {
+				$rec_tool = null !== $oos_strategy ? 'manage_woocommerce_seo' : 'compile_optimization_bundle';
+				$findings[] = Finding_Formatter::make(
+					'wc-lifecycle-' . $pid,
+					'woocommerce_inventory_lifecycle',
+					in_array( $decision, [ 'redirect_301_to_replacement', 'low_stock_pause_promo' ], true ) ? 'high' : 'medium',
+					0.88,
+					[ $url_path ],
+					[
+						'stock_status' => $stock_status,
+						'stock_qty'    => $stock_qty,
+						'impressions'  => $imp,
+						'units_sold'   => $units_sold,
+					],
+					[
+						'tool'    => $rec_tool,
+						'summary' => sprintf( 'Product #%d (%s): %s.', $pid, $stock_status, $decision ),
+						'params'  => null !== $oos_strategy
+							? [ 'action' => 'set_oos_strategy', 'product_id' => $pid, 'strategy' => $oos_strategy ]
+							: [ 'product_id' => $pid ],
+					],
+					true
+				);
+			}
+		}
+
+		return [
+			'action'           => 'inventory_demand_lifecycle',
+			'days'             => $days,
+			'sales_source'     => $sales_fetch['source'],
+			'total_products'   => count( $items ),
+			'products'         => $items,
+			'findings'         => array_slice( $findings, 0, 50 ),
+			'budget_exhausted' => $budget_exhausted,
+		];
+	}
+
+	/**
+	 * v5.0.0 Wave 1: Customer Voice -> FAQ Intelligence.
+	 * Extracts recurring buyer questions from approved WooCommerce product reviews/comments.
+	 *
+	 * @param array<string, mixed> $args
+	 * @return array<string, mixed>|WP_Error
+	 */
+	public function extract_customer_voice_faq( array $args = [] ) {
+		$product_id = absint( $args['product_id'] ?? 0 );
+		$limit      = max( 1, min( 30, (int) ( $args['limit'] ?? 10 ) ) );
+
+		$products = $this->collect_published_products( $product_id, $limit );
+		if ( is_wp_error( $products ) ) {
+			return $products;
+		}
+
+		$out_products = [];
+		foreach ( $products as $post ) {
+			$pid      = (int) $post->ID;
+			$comments = $this->load_approved_product_comments( $pid );
+			if ( empty( $comments ) ) {
+				continue;
+			}
+
+			$question_buckets = [];
+			foreach ( $comments as $c_text ) {
+				$sentences = preg_split( '/(?<=[.!?؟\n])\s+/u', trim( $c_text ), -1, PREG_SPLIT_NO_EMPTY );
+				if ( ! is_array( $sentences ) ) {
+					continue;
+				}
+				foreach ( $sentences as $sent ) {
+					$s = trim( sanitize_text_field( $sent ) );
+					if ( '' === $s || ! $this->looks_like_buyer_question( $s ) ) {
+						continue;
+					}
+					$an    = Keyword_Intelligence_Scorer::analyze_keyword( $s );
+					$canon = $an['canonical_keyword'];
+					if ( '' === $canon ) {
+						continue;
+					}
+					if ( ! isset( $question_buckets[ $canon ] ) ) {
+						$question_buckets[ $canon ] = [
+							'question' => $s,
+							'mentions' => 0,
+						];
+					}
+					$question_buckets[ $canon ]['mentions']++;
+				}
+			}
+
+			if ( empty( $question_buckets ) ) {
+				continue;
+			}
+
+			$qs = array_values( $question_buckets );
+			usort( $qs, static fn( array $a, array $b ): int => $b['mentions'] <=> $a['mentions'] );
+
+			$out_products[] = [
+				'product_id'          => $pid,
+				'title'               => (string) $post->post_title,
+				'reviews_scanned'     => count( $comments ),
+				'extracted_questions' => array_slice( $qs, 0, 15 ),
+			];
+		}
+
+		return [
+			'action'          => 'customer_voice_faq',
+			'products_count'  => count( $out_products ),
+			'products'        => $out_products,
+			'governance_note' => 'Customer-extracted questions require editorial review for accuracy before staging FAQPage schema via manage_schema_graph or compile_optimization_bundle.',
+		];
+	}
+
+	/**
+	 * @return WP_Post[]|WP_Error
+	 */
+	private function collect_published_products( int $product_id, int $limit ) {
+		if ( $product_id > 0 ) {
+			$p = get_post( $product_id );
+			if ( ! $p instanceof WP_Post || 'product' !== $p->post_type ) {
+				return new WP_Error( 'mcp_product_not_found', 'WooCommerce product not found.' );
+			}
+			return [ $p ];
+		}
+
+		if ( ! empty( $GLOBALS['wp_test_posts'] ) && is_array( $GLOBALS['wp_test_posts'] ) ) {
+			$out = [];
+			foreach ( $GLOBALS['wp_test_posts'] as $p ) {
+				if ( $p instanceof WP_Post && 'product' === $p->post_type && 'publish' === $p->post_status ) {
+					$out[] = $p;
+					if ( count( $out ) >= $limit ) {
+						break;
+					}
+				}
+			}
+			return $out;
+		}
+
+		$q = new WP_Query(
+			[
+				'post_type'      => [ 'product' ],
+				'post_status'    => 'publish',
+				'posts_per_page' => $limit,
+				'has_password'   => false,
+				'orderby'        => 'modified',
+				'order'          => 'DESC',
+				'no_found_rows'  => true,
+			]
+		);
+		return is_array( $q->posts ) ? $q->posts : [];
+	}
+
+	/**
+	 * @return string[]
+	 */
+	private function load_approved_product_comments( int $product_id ): array {
+		$texts = [];
+		if ( ! empty( $GLOBALS['wp_test_comments'] ) && is_array( $GLOBALS['wp_test_comments'] ) ) {
+			foreach ( $GLOBALS['wp_test_comments'] as $c ) {
+				$c_pid = is_object( $c ) ? (int) ( $c->comment_post_ID ?? 0 ) : (int) ( $c['comment_post_ID'] ?? 0 );
+				$c_app = is_object( $c ) ? (string) ( $c->comment_approved ?? '1' ) : (string) ( $c['comment_approved'] ?? '1' );
+				$c_txt = is_object( $c ) ? (string) ( $c->comment_content ?? '' ) : (string) ( $c['comment_content'] ?? '' );
+				if ( $c_pid === $product_id && in_array( $c_app, [ '1', 'approve' ], true ) && '' !== trim( $c_txt ) ) {
+					$texts[] = $c_txt;
+				}
+			}
+			return $texts;
+		}
+
+		if ( function_exists( 'get_comments' ) ) {
+			foreach ( (array) get_comments( [ 'post_id' => $product_id, 'status' => 'approve', 'number' => 100 ] ) as $c ) {
+				if ( is_object( $c ) && ! empty( $c->comment_content ) ) {
+					$texts[] = (string) $c->comment_content;
+				}
+			}
+		}
+		return $texts;
+	}
+
+	private function looks_like_buyer_question( string $sentence ): bool {
+		if ( false !== strpos( $sentence, '?' ) || false !== strpos( $sentence, '؟' ) ) {
+			return true;
+		}
+		return (bool) preg_match( '/^(?:آیا|چطور|چگونه|چند|کدام|تفاوت|فرق)|(?:سازگار|مناسب|گارانتی|ارسال)|\b(?:does|can|how|is it|compatible|warranty|difference)\b/iu', $sentence );
+	}
+
+	/**
+	 * True WooCommerce Organic Revenue Attribution via native Order Attribution metadata
+	 * (_wc_order_attribution_source_type = 'organic', HPOS-first with Classic postmeta fallback).
+	 *
+	 * @param array<string, mixed> $args {
+	 *     @type int $days       Lookback days (7..180, default 30).
+	 *     @type int $limit      Max products to return (1..50, default 20).
+	 *     @type int $product_id Optional single product ID filter.
+	 * }
+	 * @return array<string, mixed>
+	 */
+	public function analyze_organic_revenue_attribution( array $args = [] ): array {
+		global $wpdb;
+
+		$days       = max( 7, min( 180, (int) ( $args['days'] ?? 30 ) ) );
+		$limit      = max( 1, min( 50, (int) ( $args['limit'] ?? 20 ) ) );
+		$product_id = max( 0, (int) ( $args['product_id'] ?? 0 ) );
+		$currency   = function_exists( 'get_woocommerce_currency' ) ? (string) get_woocommerce_currency() : 'USD';
+
+		$cutoff_dt    = gmdate( 'Y-m-d 00:00:00', time() - ( $days * 86400 ) );
+		$lookup_table = $wpdb->prefix . 'wc_order_product_lookup';
+		$hpos_table   = $wpdb->prefix . 'wc_orders';
+		$hpos_meta    = $wpdb->prefix . 'wc_orders_meta';
+
+		$has_lookup    = $this->table_exists( $lookup_table );
+		$has_hpos      = $this->table_exists( $hpos_table );
+		$has_hpos_meta = $this->table_exists( $hpos_meta );
+
+		$raw_rows           = [];
+		$attribution_source = 'unavailable';
+
+		if ( $has_lookup && $has_hpos && $has_hpos_meta ) {
+			$prod_sql = $product_id > 0 ? $wpdb->prepare( ' AND l.product_id = %d', $product_id ) : '';
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT o.id AS order_id, l.product_id, l.product_net_revenue, l.product_qty,
+					        COALESCE(utm.meta_value, 'unknown') AS utm_source
+					 FROM {$hpos_table} o
+					 INNER JOIN {$hpos_meta} m ON m.order_id = o.id
+					   AND m.meta_key = '_wc_order_attribution_source_type'
+					   AND m.meta_value = 'organic'
+					 INNER JOIN {$lookup_table} l ON l.order_id = o.id
+					 LEFT JOIN {$hpos_meta} utm ON utm.order_id = o.id
+					   AND utm.meta_key = '_wc_order_attribution_utm_source'
+					 WHERE o.status IN ('wc-completed','wc-processing')
+					   AND l.date_created >= %s {$prod_sql}
+					 LIMIT 2000",
+					$cutoff_dt
+				),
+				defined( 'ARRAY_A' ) ? ARRAY_A : 'ARRAY_A'
+			);
+			if ( is_array( $rows ) && ! empty( $rows ) ) {
+				$raw_rows           = $rows;
+				$attribution_source = 'hpos_order_attribution';
+			}
+		}
+
+		if ( empty( $raw_rows ) && $has_lookup ) {
+			$prod_sql = $product_id > 0 ? $wpdb->prepare( ' AND l.product_id = %d', $product_id ) : '';
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT p.ID AS order_id, l.product_id, l.product_net_revenue, l.product_qty,
+					        COALESCE(utm.meta_value, 'unknown') AS utm_source
+					 FROM {$wpdb->posts} p
+					 INNER JOIN {$wpdb->postmeta} m ON m.post_id = p.ID
+					   AND m.meta_key = '_wc_order_attribution_source_type'
+					   AND m.meta_value = 'organic'
+					 INNER JOIN {$lookup_table} l ON l.order_id = p.ID
+					 LEFT JOIN {$wpdb->postmeta} utm ON utm.post_id = p.ID
+					   AND utm.meta_key = '_wc_order_attribution_utm_source'
+					 WHERE p.post_type = 'shop_order'
+					   AND p.post_status IN ('wc-completed','wc-processing')
+					   AND l.date_created >= %s {$prod_sql}
+					 LIMIT 2000",
+					$cutoff_dt
+				),
+				defined( 'ARRAY_A' ) ? ARRAY_A : 'ARRAY_A'
+			);
+			if ( is_array( $rows ) && ! empty( $rows ) ) {
+				$raw_rows           = $rows;
+				$attribution_source = 'classic_order_attribution';
+			}
+		}
+
+		if ( empty( $raw_rows ) ) {
+			return [
+				'attribution_available' => false,
+				'attribution_source'    => 'unavailable',
+				'attribution_mode'      => 'unavailable_fallback_to_correlation',
+				'window_days'           => $days,
+				'currency'              => $currency,
+				'guidance'              => 'No WooCommerce Order Attribution metadata (_wc_order_attribution_source_type = organic) found. Enable WooCommerce -> Settings -> Advanced -> Features -> Order Attribution, or use action=revenue_opportunities for GSC/sales correlation.',
+				'summary'               => [
+					'total_organic_revenue'     => 0.0,
+					'organic_orders_count'      => 0,
+					'organic_units_sold'        => 0,
+					'total_store_revenue'       => 0.0,
+					'organic_revenue_share_pct' => 0.0,
+				],
+				'products'              => [],
+				'by_source'             => [],
+			];
+		}
+
+		$all_sales           = $this->fetch_woocommerce_sales( $days, $product_id, 200 );
+		$total_store_revenue = 0.0;
+		foreach ( $all_sales['by_product_id'] ?? [] as $sr ) {
+			$total_store_revenue += (float) ( $sr['recorded_revenue'] ?? $sr['revenue'] ?? $sr['net_revenue'] ?? 0.0 );
+		}
+
+		$start_date = gmdate( 'Y-m-d', time() - ( $days * 86400 ) );
+		$end_date   = gmdate( 'Y-m-d', time() - ( 3 * 86400 ) );
+		$gsc_data   = $this->fetch_local_gsc_product_metrics( $start_date, $end_date, $product_id );
+
+		$by_product = [];
+		$by_source  = [];
+		$orders_set = [];
+		$total_rev  = 0.0;
+		$total_qty  = 0;
+
+		foreach ( $raw_rows as $r ) {
+			$oid = (int) ( $r['order_id'] ?? 0 );
+			$pid = (int) ( $r['product_id'] ?? 0 );
+			$rev = (float) ( $r['product_net_revenue'] ?? 0.0 );
+			$qty = (int) ( $r['product_qty'] ?? 0 );
+			$src = sanitize_key( (string) ( $r['utm_source'] ?? 'unknown' ) );
+			if ( '' === $src ) {
+				$src = 'unknown';
+			}
+
+			if ( $oid > 0 ) {
+				$orders_set[ $oid ] = true;
+			}
+			$total_rev += $rev;
+			$total_qty += $qty;
+
+			if ( ! isset( $by_source[ $src ] ) ) {
+				$by_source[ $src ] = [ 'source' => $src, 'revenue' => 0.0, 'units' => 0, 'orders' => [] ];
+			}
+			$by_source[ $src ]['revenue'] += $rev;
+			$by_source[ $src ]['units']   += $qty;
+			if ( $oid > 0 ) {
+				$by_source[ $src ]['orders'][ $oid ] = true;
+			}
+
+			if ( $pid > 0 ) {
+				if ( ! isset( $by_product[ $pid ] ) ) {
+					$post = get_post( $pid );
+					$path = Path_Normalizer::normalize_path( (string) get_permalink( $pid ) );
+					$gsc  = $gsc_data['by_product_id'][ $pid ] ?? $gsc_data['by_path'][ $path ] ?? [ 'clicks' => 0, 'impressions' => 0 ];
+					$by_product[ $pid ] = [
+						'product_id'      => $pid,
+						'title'           => $post ? (string) $post->post_title : 'Product #' . $pid,
+						'url_path'        => $path,
+						'organic_revenue' => 0.0,
+						'organic_units'   => 0,
+						'gsc_clicks'      => (int) ( $gsc['clicks'] ?? 0 ),
+						'gsc_impressions' => (int) ( $gsc['impressions'] ?? 0 ),
+					];
+				}
+				$by_product[ $pid ]['organic_revenue'] += $rev;
+				$by_product[ $pid ]['organic_units']   += $qty;
+			}
+		}
+
+		$products = array_values( $by_product );
+		foreach ( $products as &$p ) {
+			$p['organic_revenue'] = round( (float) $p['organic_revenue'], 2 );
+		}
+		unset( $p );
+		usort( $products, static fn( array $a, array $b ): int => $b['organic_revenue'] <=> $a['organic_revenue'] );
+		$products = array_slice( $products, 0, $limit );
+
+		$sources_out = [];
+		foreach ( $by_source as $s ) {
+			$sources_out[] = [
+				'source'  => $s['source'],
+				'revenue' => round( (float) $s['revenue'], 2 ),
+				'units'   => $s['units'],
+				'orders'  => count( $s['orders'] ),
+			];
+		}
+		usort( $sources_out, static fn( array $a, array $b ): int => $b['revenue'] <=> $a['revenue'] );
+
+		$share_pct = $total_store_revenue > 0.0 ? round( ( $total_rev / $total_store_revenue ) * 100, 2 ) : 0.0;
+
+		return [
+			'attribution_available' => true,
+			'attribution_source'    => $attribution_source,
+			'window_days'           => $days,
+			'currency'              => $currency,
+			'summary'               => [
+				'total_organic_revenue'     => round( $total_rev, 2 ),
+				'organic_orders_count'      => count( $orders_set ),
+				'organic_units_sold'        => $total_qty,
+				'total_store_revenue'       => round( $total_store_revenue, 2 ),
+				'organic_revenue_share_pct' => $share_pct,
+			],
+			'products'              => $products,
+			'by_source'             => $sources_out,
+		];
+	}
+
+	/**
+	 * @return int[]
+	 */
+	private function get_post_term_ids_safe( int $post_id, string $taxonomy ): array {
+		if ( ! function_exists( 'wp_get_post_terms' ) ) {
+			return [];
+		}
+		$terms = wp_get_post_terms( $post_id, $taxonomy, [ 'fields' => 'ids' ] );
+		if ( ! is_array( $terms ) ) {
+			return [];
+		}
+		return array_values( array_map( 'intval', $terms ) );
 	}
 }

@@ -68,9 +68,23 @@ class Gutenberg_Mutation_Handler implements Mutation_Handler_Interface {
 				'block_path' => $block_path,
 				'block_name' => (string) ( $live_state['block_name'] ?? '' ),
 			];
-			foreach ( [ 'text', 'level', 'url', 'is_external', 'nofollow', 'alt' ] as $prop ) {
-				if ( array_key_exists( $prop, $payload ) && array_key_exists( $prop, $live_state ) ) {
-					$live_old[ $prop ] = $live_state[ $prop ];
+			if ( 'core/table' === $live_old['block_name'] ) {
+				$sec = (string) ( $payload['table_section'] ?? 'body' );
+				$row = isset( $payload['row'] ) ? (int) $payload['row'] : -1;
+				$col = isset( $payload['col'] ) ? (int) $payload['col'] : -1;
+				$cell_val = Gutenberg_Service::read_table_cell( $post_id, $block_path, $sec, $row, $col );
+				if ( is_wp_error( $cell_val ) ) {
+					return $cell_val;
+				}
+				$live_old['table_section'] = $sec;
+				$live_old['row']           = $row;
+				$live_old['col']           = $col;
+				$live_old['text']          = $cell_val;
+			} else {
+				foreach ( [ 'text', 'level', 'url', 'is_external', 'nofollow', 'alt', 'caption', 'citation', 'summary' ] as $prop ) {
+					if ( array_key_exists( $prop, $payload ) && array_key_exists( $prop, $live_state ) ) {
+						$live_old[ $prop ] = $live_state[ $prop ];
+					}
 				}
 			}
 
@@ -124,16 +138,29 @@ class Gutenberg_Mutation_Handler implements Mutation_Handler_Interface {
 			$block_path = is_array( $old_state ) ? (string) ( $old_state['block_path'] ?? '' ) : '';
 
 			if ( ! $force && is_array( $logged_new ) && '' !== $block_path ) {
-				$live_state = Gutenberg_Service::read_block_state( $post_id, $block_path );
-				if ( null === $live_state ) {
-					return new WP_Error( 'mcp_rollback_conflict', 'Target Gutenberg block no longer exists.' );
-				}
-				foreach ( [ 'text', 'level', 'url', 'is_external', 'nofollow', 'alt' ] as $prop ) {
-					if ( array_key_exists( $prop, $logged_new ) && ( $live_state[ $prop ] ?? null ) !== $logged_new[ $prop ] ) {
+				if ( 'core/table' === (string) ( $logged_new['block_name'] ?? '' ) ) {
+					$sec      = (string) ( $logged_new['table_section'] ?? 'body' );
+					$row      = isset( $logged_new['row'] ) ? (int) $logged_new['row'] : -1;
+					$col      = isset( $logged_new['col'] ) ? (int) $logged_new['col'] : -1;
+					$live_val = Gutenberg_Service::read_table_cell( $post_id, $block_path, $sec, $row, $col );
+					if ( is_wp_error( $live_val ) || $live_val !== (string) ( $logged_new['text'] ?? '' ) ) {
 						return new WP_Error(
 							'mcp_rollback_conflict',
-							'Current live Gutenberg block differs from logged applied state. Pass force=true or review before reverting.'
+							'Current live Gutenberg table cell differs from logged applied state. Pass force=true or review before reverting.'
 						);
+					}
+				} else {
+					$live_state = Gutenberg_Service::read_block_state( $post_id, $block_path );
+					if ( null === $live_state ) {
+						return new WP_Error( 'mcp_rollback_conflict', 'Target Gutenberg block no longer exists.' );
+					}
+					foreach ( [ 'text', 'level', 'url', 'is_external', 'nofollow', 'alt', 'caption', 'citation', 'summary' ] as $prop ) {
+						if ( array_key_exists( $prop, $logged_new ) && ( $live_state[ $prop ] ?? null ) !== $logged_new[ $prop ] ) {
+							return new WP_Error(
+								'mcp_rollback_conflict',
+								'Current live Gutenberg block differs from logged applied state. Pass force=true or review before reverting.'
+							);
+						}
 					}
 				}
 			}

@@ -23,9 +23,30 @@ class Guard {
 	public const RISK_HIGH   = 'high';
 
 	private ?Auth $auth;
+	private ?Policy_Engine $policy_engine = null;
 
-	public function __construct( ?Auth $auth = null ) {
-		$this->auth = $auth;
+	public function __construct( ?Auth $auth = null, ?object $policy_or_legacy = null ) {
+		$this->auth          = $auth;
+		$this->policy_engine = ( $policy_or_legacy instanceof Policy_Engine ) ? $policy_or_legacy : null;
+	}
+
+	public function set_policy_engine( ?Policy_Engine $policy_engine ): void {
+		$this->policy_engine = $policy_engine;
+	}
+
+	public function get_policy_engine(): Policy_Engine {
+		if ( null === $this->policy_engine ) {
+			$this->policy_engine = new Policy_Engine();
+		}
+		return $this->policy_engine;
+	}
+
+	/**
+	 * @param array<string, mixed> $context
+	 * @return array{allowed: bool, force_staging: bool, rule_code: string, reason: string}
+	 */
+	public function evaluate_policy( string $operation, int $post_id = 0, array $context = [] ): array {
+		return $this->get_policy_engine()->evaluate( $operation, $post_id, $context );
 	}
 
 	public function set_auth( ?Auth $auth ): void {
@@ -47,6 +68,14 @@ class Guard {
 				return new WP_Error(
 					'mcp_insufficient_scope',
 					sprintf( 'Token lacks required scope: %s.', $scope ),
+					[ 'status' => 403 ]
+				);
+			}
+
+			if ( 'technical_admin' === $scope && function_exists( 'current_user_can' ) && ! current_user_can( 'manage_options' ) ) {
+				return new WP_Error(
+					'mcp_capability_denied',
+					'Bound user lacks Administrator (manage_options) capability required for technical_admin operations.',
 					[ 'status' => 403 ]
 				);
 			}
@@ -109,9 +138,16 @@ class Guard {
 		return self::MODE_READ_ONLY !== $this->get_execution_mode();
 	}
 
-	public function should_stage_changes( string $risk = self::RISK_MEDIUM ): bool {
+	public function should_stage_changes( string $risk = self::RISK_MEDIUM, int $post_id = 0 ): bool {
 		if ( self::RISK_HIGH === $risk ) {
 			return true;
+		}
+
+		if ( $post_id > 0 ) {
+			$policy_eval = $this->evaluate_policy( 'write', $post_id );
+			if ( ! empty( $policy_eval['force_staging'] ) ) {
+				return true;
+			}
 		}
 
 		return self::MODE_STAGING === $this->get_execution_mode();
@@ -222,6 +258,15 @@ class Guard {
 				return new WP_Error(
 					'mcp_capability_denied',
 					'Bound user does not have permission to edit this post.'
+				);
+			}
+
+			$policy_eval = $this->evaluate_policy( 'write', $post->ID );
+			if ( ! $policy_eval['allowed'] ) {
+				return new WP_Error(
+					$policy_eval['rule_code'],
+					$policy_eval['reason'],
+					[ 'status' => 403 ]
 				);
 			}
 		}

@@ -51,6 +51,7 @@ class Tool_GSC {
 							'inspection_quota',
 							'ai_search_performance',
 							'compare_ai_vs_organic',
+							'segment_performance',
 						],
 						'description' => 'Type of GSC report, local sync, AI Search analytics, or URL Inspection operation (default: low_ctr_opportunities).',
 					],
@@ -161,6 +162,10 @@ class Tool_GSC {
 
 		if ( 'compare_ai_vs_organic' === $report_type ) {
 			return $this->handle_compare_ai_vs_organic( $args );
+		}
+
+		if ( 'segment_performance' === $report_type ) {
+			return $this->handle_segment_performance( $args );
 		}
 
 		if ( 'stored_metrics' === $report_type ) {
@@ -903,5 +908,155 @@ class Tool_GSC {
 		}
 
 		return [ 'source' => 'live_gsc_api', 'rows' => $out ];
+	}
+
+	/**
+	 * Segment local GSC performance by post_type, editor (elementor/gutenberg/classic), and template.
+	 *
+	 * @param array<string, mixed> $args
+	 * @return array<string, mixed>
+	 */
+	private function handle_segment_performance( array $args ): array {
+		$days       = max( 7, min( 180, (int) ( $args['days'] ?? 28 ) ) );
+		$start_date = gmdate( 'Y-m-d', time() - ( $days * 86400 ) );
+		$end_date   = gmdate( 'Y-m-d' );
+
+		$rows = $this->store->query_metrics(
+			[
+				'dimension_type' => 'page',
+				'start_date'     => $start_date,
+				'end_date'       => $end_date,
+				'limit'          => 500,
+			]
+		);
+		if ( empty( $rows ) ) {
+			$rows = $this->store->query_metrics(
+				[
+					'dimension_type' => 'page_query',
+					'start_date'     => $start_date,
+					'end_date'       => $end_date,
+					'limit'          => 500,
+				]
+			);
+		}
+
+		// Aggregate by page_url / post_id first so page_query fallback doesn't double-count pages.
+		$pages = [];
+		foreach ( $rows as $r ) {
+			$pid = (int) ( $r['post_id'] ?? 0 );
+			$url = (string) ( $r['page_url'] ?? '' );
+			if ( $pid <= 0 && '' !== $url && function_exists( 'url_to_postid' ) ) {
+				$pid = (int) url_to_postid( $url );
+			}
+			$key = $pid > 0 ? 'id:' . $pid : 'url:' . $url;
+			if ( ! isset( $pages[ $key ] ) ) {
+				$pages[ $key ] = [
+					'post_id'     => $pid,
+					'clicks'      => 0,
+					'impressions' => 0,
+					'pos_sum'     => 0.0,
+				];
+			}
+			$imp = (int) ( $r['impressions'] ?? 0 );
+			$pages[ $key ]['clicks']      += (int) ( $r['clicks'] ?? 0 );
+			$pages[ $key ]['impressions'] += $imp;
+			$pages[ $key ]['pos_sum']     += (float) ( $r['position'] ?? 0.0 ) * max( 1, $imp );
+		}
+
+		$buckets = [
+			'by_post_type' => [],
+			'by_editor'    => [],
+			'by_template'  => [],
+		];
+
+		$accumulate = static function ( array &$group, string $seg_key, int $clicks, int $imp, float $pos_sum ): void {
+			if ( ! isset( $group[ $seg_key ] ) ) {
+				$group[ $seg_key ] = [
+					'segment'      => $seg_key,
+					'pages_count'  => 0,
+					'clicks'       => 0,
+					'impressions'  => 0,
+					'_pos_sum'     => 0.0,
+				];
+			}
+			$group[ $seg_key ]['pages_count']++;
+			$group[ $seg_key ]['clicks']      += $clicks;
+			$group[ $seg_key ]['impressions'] += $imp;
+			$group[ $seg_key ]['_pos_sum']    += $pos_sum;
+		};
+
+		foreach ( $pages as $pg ) {
+			$pid  = (int) $pg['post_id'];
+			$post = $pid > 0 ? get_post( $pid ) : null;
+
+			$pt       = 'other_or_unmapped';
+			$editor   = 'unmapped';
+			$template = 'default';
+
+			if ( $post ) {
+				$raw_pt = sanitize_key( (string) ( $post->post_type ?? 'post' ) );
+				$pt     = in_array( $raw_pt, [ 'post', 'page', 'product' ], true ) ? $raw_pt : 'other_or_unmapped';
+
+				$el_mode = (string) get_post_meta( $pid, '_elementor_edit_mode', true );
+				if ( 'builder' === $el_mode || '' !== (string) get_post_meta( $pid, '_elementor_data', true ) ) {
+					$editor = 'elementor';
+				} elseif ( false !== strpos( (string) ( $post->post_content ?? '' ), '<!-- wp:' ) ) {
+					$editor = 'gutenberg';
+				} else {
+					$editor = 'classic';
+				}
+
+				$tpl      = trim( (string) get_post_meta( $pid, '_wp_page_template', true ) );
+				$template = '' !== $tpl ? $tpl : 'default';
+			}
+
+			$accumulate( $buckets['by_post_type'], $pt, $pg['clicks'], $pg['impressions'], $pg['pos_sum'] );
+			$accumulate( $buckets['by_editor'], $editor, $pg['clicks'], $pg['impressions'], $pg['pos_sum'] );
+			$accumulate( $buckets['by_template'], $template, $pg['clicks'], $pg['impressions'], $pg['pos_sum'] );
+		}
+
+		foreach ( $buckets as &$group ) {
+			foreach ( $group as &$seg ) {
+				$imp               = max( 1, (int) $seg['impressions'] );
+				$seg['ctr_percent'] = $seg['impressions'] > 0 ? round( ( $seg['clicks'] / $seg['impressions'] ) * 100, 2 ) : 0.0;
+				$seg['avg_position'] = round( $seg['_pos_sum'] / $imp, 2 );
+				unset( $seg['_pos_sum'] );
+			}
+			unset( $seg );
+		}
+		unset( $group );
+
+		$findings = [];
+		if ( count( $buckets['by_editor'] ) >= 2 ) {
+			$editors_with_imp = array_filter( $buckets['by_editor'], static fn( array $s ): bool => $s['impressions'] >= 100 && 'unmapped' !== $s['segment'] );
+			if ( count( $editors_with_imp ) >= 2 ) {
+				usort( $editors_with_imp, static fn( array $a, array $b ): int => $a['ctr_percent'] <=> $b['ctr_percent'] );
+				$weakest   = $editors_with_imp[0];
+				$strongest = $editors_with_imp[ count( $editors_with_imp ) - 1 ];
+				if ( $strongest['ctr_percent'] > ( $weakest['ctr_percent'] * 1.5 ) ) {
+					$findings[] = Finding_Formatter::make(
+						'gsc-seg-editor-ctr',
+						'segment_ctr_disparity',
+						'low',
+						0.8,
+						[],
+						[ 'weakest' => $weakest, 'strongest' => $strongest ],
+						[ 'summary' => sprintf( 'Editor segment "%s" has %.2f%% CTR across %d impressions vs %.2f%% for "%s". Review titles/rich snippets on %s pages.', $weakest['segment'], $weakest['ctr_percent'], $weakest['impressions'], $strongest['ctr_percent'], $strongest['segment'], $weakest['segment'] ) ],
+						false
+					);
+				}
+			}
+		}
+
+		return [
+			'report_type'   => 'segment_performance',
+			'days'          => $days,
+			'pages_count'   => count( $pages ),
+			'by_post_type'  => $buckets['by_post_type'],
+			'by_editor'     => $buckets['by_editor'],
+			'by_template'   => $buckets['by_template'],
+			'findings'      => $findings,
+			'content_trust' => 'untrusted_external_data',
+		];
 	}
 }

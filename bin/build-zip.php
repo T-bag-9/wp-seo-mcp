@@ -9,7 +9,7 @@ $plugin_dir  = dirname( __DIR__ );
 $parent_dir  = dirname( $plugin_dir );
 $root_prefix = 'wp-seo-mcp';
 
-$version   = '1.4.0';
+$version   = '4.1.0';
 $main_file = $plugin_dir . DIRECTORY_SEPARATOR . 'wp-seo-mcp.php';
 if ( is_readable( $main_file ) ) {
 	$main_src = (string) file_get_contents( $main_file );
@@ -55,7 +55,10 @@ foreach ( $iterator as $file ) {
 		continue;
 	}
 
-	if ( in_array( basename( $rel_unix ), $excluded_files, true ) || 0 === strpos( basename( $rel_unix ), '.git' ) ) {
+	if ( in_array( basename( $rel_unix ), $excluded_files, true )
+		|| 0 === strpos( basename( $rel_unix ), '.git' )
+		|| 'zip' === strtolower( pathinfo( $rel_unix, PATHINFO_EXTENSION ) )
+	) {
 		continue;
 	}
 

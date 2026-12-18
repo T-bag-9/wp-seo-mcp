@@ -99,6 +99,66 @@ $crawler_cards = [
 	</div>
 <?php endif; ?>
 
+<?php
+$lic_state  = \WP_SEO_MCP\Security\License_Manager::get_state();
+$lic_status = \WP_SEO_MCP\Security\License_Manager::get_effective_status();
+$lic_badges = [
+	'active'            => [ 'label' => 'Active (Offline Ed25519)', 'color' => '#00a32a' ],
+	'local_dev'         => [ 'label' => 'Local Dev', 'color' => '#2271b1' ],
+	'domain_mismatch'   => [ 'label' => 'Domain Mismatch', 'color' => '#d63638' ],
+	'expired'           => [ 'label' => 'Expired', 'color' => '#d63638' ],
+	'invalid_signature' => [ 'label' => 'Invalid Signature', 'color' => '#d63638' ],
+	'inactive'          => [ 'label' => 'Inactive', 'color' => '#646970' ],
+];
+$lic_badge   = $lic_badges[ $lic_status ] ?? [ 'label' => ucfirst( $lic_status ), 'color' => '#646970' ];
+$lic_domains = isset( $lic_state['domains'] ) && is_array( $lic_state['domains'] ) ? $lic_state['domains'] : [];
+?>
+<div class="card" style="max-width: 1020px; margin-top: 16px;">
+	<h2>لایسنس آفلاین (Offline Signed License)</h2>
+	<p>
+		وضعیت فعلی:
+		<span style="display:inline-block;padding:2px 8px;border-radius:4px;color:#fff;font-weight:600;background:<?php echo esc_attr( $lic_badge['color'] ); ?>;">
+			<?php echo esc_html( $lic_badge['label'] ); ?>
+		</span>
+		<?php if ( ! empty( $lic_state['plan'] ) ) : ?>
+			&nbsp;|&nbsp; پلن: <code dir="ltr"><?php echo esc_html( strtoupper( (string) $lic_state['plan'] ) ); ?></code>
+		<?php endif; ?>
+		<?php if ( ! empty( $lic_state['key_masked'] ) ) : ?>
+			&nbsp;|&nbsp; کلید: <code dir="ltr"><?php echo esc_html( (string) $lic_state['key_masked'] ); ?></code>
+		<?php endif; ?>
+		<?php if ( ! empty( $lic_domains ) ) : ?>
+			&nbsp;|&nbsp; دامنه‌های مجاز: <code dir="ltr"><?php echo esc_html( implode( ', ', $lic_domains ) ); ?></code>
+		<?php endif; ?>
+		<?php if ( ! empty( $lic_state['license_id'] ) ) : ?>
+			&nbsp;|&nbsp; انقضا: <code dir="ltr"><?php echo esc_html( '' !== (string) ( $lic_state['expires_at'] ?? '' ) ? (string) $lic_state['expires_at'] : 'Lifetime' ); ?></code>
+		<?php endif; ?>
+	</p>
+
+	<?php if ( in_array( $lic_status, [ 'inactive', 'domain_mismatch', 'expired', 'invalid_signature' ], true ) ) : ?>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+			<?php wp_nonce_field( 'wp_seo_mcp_license_nonce' ); ?>
+			<input type="hidden" name="action" value="wp_seo_mcp_activate_license" />
+			<input type="text" name="license_key" value="" class="large-text code" dir="ltr" placeholder="کلید لایسنس امضاشده (WSM1.…) را وارد کنید" required style="max-width:560px;" />
+			<button type="submit" class="button button-primary">Activate</button>
+		</form>
+	<?php endif; ?>
+
+	<?php if ( ! empty( $lic_state['key_envelope'] ) ) : ?>
+		<div style="display:flex;gap:8px;align-items:center;margin-top:10px;">
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<?php wp_nonce_field( 'wp_seo_mcp_license_nonce' ); ?>
+				<input type="hidden" name="action" value="wp_seo_mcp_recheck_license" />
+				<button type="submit" class="button">Re-verify Signature</button>
+			</form>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<?php wp_nonce_field( 'wp_seo_mcp_license_nonce' ); ?>
+				<input type="hidden" name="action" value="wp_seo_mcp_deactivate_license" />
+				<button type="submit" class="button button-link-delete">Deactivate This Site</button>
+			</form>
+		</div>
+	<?php endif; ?>
+</div>
+
 <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="max-width: 1020px; margin-top: 16px;">
 	<?php wp_nonce_field( 'wp_seo_mcp_save_settings' ); ?>
 	<input type="hidden" name="action" value="wp_seo_mcp_save_settings" />
@@ -159,6 +219,27 @@ $crawler_cards = [
 							<?php endif; ?>
 						</label>
 					<?php endforeach; ?>
+					<?php if ( ! empty( $structural_types ) && is_array( $structural_types ) ) : ?>
+						<div class="wsmcp-subbox" style="margin-top: 10px; border-right: 3px solid #dba617;">
+							<strong>بلوک‌های ساختاری قالب (اختیاری / Opt-in — مانند فوتر و هدر):</strong>
+							<span class="description" style="display: block; margin: 4px 0 8px;">
+								فعال‌سازی این موارد به هوش مصنوعی اجازه بررسی و ویرایش بلوک‌های سراسری سایت (مثلاً <code>cms_block</code> وودمارت) را می‌دهد. در حالت پیش‌فرض غیرفعال است.
+							</span>
+							<?php foreach ( $structural_types as $stype_obj ) : ?>
+								<?php
+								$stype_label = ( isset( $stype_obj->labels ) && isset( $stype_obj->labels->name ) && '' !== (string) $stype_obj->labels->name )
+									? (string) $stype_obj->labels->name
+									: (string) $stype_obj->name;
+								?>
+								<label style="display: inline-block; margin-left: 16px;">
+									<input type="checkbox" name="allowed_post_types[]" value="<?php echo esc_attr( (string) $stype_obj->name ); ?>"
+										<?php checked( in_array( (string) $stype_obj->name, (array) $settings['allowed_post_types'], true ) ); ?> />
+									<?php echo esc_html( $stype_label ); ?>
+									<small>(<code><?php echo esc_html( (string) $stype_obj->name ); ?></code> — Opt-in)</small>
+								</label>
+							<?php endforeach; ?>
+						</div>
+					<?php endif; ?>
 				</td>
 			</tr>
 
@@ -248,6 +329,15 @@ $crawler_cards = [
 					<td>
 						<textarea name="allowed_cors_origins" id="allowed_cors_origins" rows="3" class="large-text code" dir="ltr" placeholder="https://claude.ai&#10;https://gemini.google.com"><?php echo esc_textarea( implode( "\n", $cors_origins ) ); ?></textarea>
 						<p class="description">هر Origin در یک خط (مثال: <code>https://claude.ai</code>). خالی گذاشتن به معنای اجازه مرورگری به همه دامنه‌ها (<code>*</code>) است. <em>توجه: CORS صرفاً یک سیاست مرورگری است و جایگزین احراز هویت با توکن یا OAuth نیست.</em></p>
+					</td>
+				</tr>
+
+				<tr>
+					<th scope="row"><label for="allowed_custom_meta_keys">کلیدهای مجاز متای سفارشی / ACF (<code>allowed_custom_meta_keys</code>)</label></th>
+					<td>
+						<?php $custom_meta_keys = \WP_SEO_MCP\Tools\Tool_Site_Meta_Text::sanitize_meta_key_allowlist( $settings['allowed_custom_meta_keys'] ?? [] ); ?>
+						<textarea name="allowed_custom_meta_keys" id="allowed_custom_meta_keys" rows="3" class="large-text code" dir="ltr" placeholder="hero_subtitle&#10;cta_button_label"><?php echo esc_textarea( implode( "\n", $custom_meta_keys ) ); ?></textarea>
+						<p class="description">هر کلید متای سفارشی یا ACF در یک خط (یا با کاما). کلیدهای شروع‌شده با <code>_</code> و پیشوندهای افزونه‌های سئو/المنتور به صورت خودکار مسدود می‌شوند.</p>
 					</td>
 				</tr>
 

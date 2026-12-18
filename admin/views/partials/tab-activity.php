@@ -150,7 +150,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 									$serp_u   = $pid > 0 ? (string) get_permalink( $pid ) : '';
 									echo Admin_Preview_Renderer::render_serp_preview( $serp_t, $serp_d, $serp_u ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 								}
-								echo Admin_Preview_Renderer::render_diff( $old_fmt, $new_fmt ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+								if ( 'elementor:widget_batch' === $fk ) {
+									echo Admin_Preview_Renderer::render_widget_batch_diff( (string) ( $row['old_value'] ?? '' ), (string) ( $row['new_value'] ?? '' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+								} elseif ( 'classic_html:batch' === $fk ) {
+									echo Admin_Preview_Renderer::render_classic_html_batch_diff( (string) ( $row['old_value'] ?? '' ), (string) ( $row['new_value'] ?? '' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+								} else {
+									echo Admin_Preview_Renderer::render_diff( $old_fmt, $new_fmt ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+								}
 								?>
 							</details>
 						</td>
@@ -176,10 +182,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 			<strong>فیلتر وضعیت:</strong>
 			<?php
 			$filters = [
-				''         => 'همه',
-				'applied'  => 'اعمال‌شده (applied)',
-				'reverted' => 'بازگشت‌خورده (reverted)',
-				'rejected' => 'ردشده (rejected)',
+				''               => 'همه',
+				'applied'        => 'اعمال‌شده (applied)',
+				'apply_mismatch' => 'ناسازگاری تایید (apply_mismatch)',
+				'reverted'       => 'بازگشت‌خورده (reverted)',
+				'rejected'       => 'ردشده (rejected)',
 			];
 			foreach ( $filters as $f_val => $f_label ) :
 				$f_url  = add_query_arg( [ 'tab' => 'activity', 'view' => 'history', 'log_status' => $f_val ], $base_url );
@@ -289,7 +296,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 									$serp_u   = $pid > 0 ? (string) get_permalink( $pid ) : '';
 									echo Admin_Preview_Renderer::render_serp_preview( $serp_t, $serp_d, $serp_u ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 								}
-								echo Admin_Preview_Renderer::render_diff( $old_fmt, $new_fmt ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+								if ( 'elementor:widget_batch' === $fk ) {
+									echo Admin_Preview_Renderer::render_widget_batch_diff( (string) ( $row['old_value'] ?? '' ), (string) ( $row['new_value'] ?? '' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+								} elseif ( 'classic_html:batch' === $fk ) {
+									echo Admin_Preview_Renderer::render_classic_html_batch_diff( (string) ( $row['old_value'] ?? '' ), (string) ( $row['new_value'] ?? '' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+								} else {
+									echo Admin_Preview_Renderer::render_diff( $old_fmt, $new_fmt ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+								}
 								?>
 							</details>
 						</td>

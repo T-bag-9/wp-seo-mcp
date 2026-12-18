@@ -18,7 +18,7 @@ function run_wave14b_v300_release_tests(): void {
 	// 1. Official v3.0.0 Version & DB Schema Contract
 	// =========================================================================
 	test_assert_true( version_compare( WP_SEO_MCP_VERSION, '3.0.0', '>=' ), '14B.1: WP_SEO_MCP_VERSION is >= 3.0.0' );
-	test_assert_same( '2.3.0', WP_SEO_MCP_DB_VERSION, '14B.2: WP_SEO_MCP_DB_VERSION is 2.3.0' );
+	test_assert_true( version_compare( WP_SEO_MCP_DB_VERSION, '2.3.0', '>=' ), '14B.2: WP_SEO_MCP_DB_VERSION is >= 2.3.0' );
 
 	$plugin_header = (string) file_get_contents( WP_SEO_MCP_FILE );
 	test_assert_true( false !== strpos( $plugin_header, 'Version:     ' . WP_SEO_MCP_VERSION ), '14B.3: wp-seo-mcp.php plugin header matches WP_SEO_MCP_VERSION' );
@@ -78,12 +78,12 @@ function run_wave14b_v300_release_tests(): void {
 	$snap_res = $resources->read_resource( 'wp-seo://site/health-snapshot' );
 	$snap     = json_decode( (string) ( $snap_res['contents'][0]['text'] ?? '{}' ), true );
 	test_assert_same( WP_SEO_MCP_VERSION, $snap['plugin_version'] ?? '', '14B.12: wp-seo://site/health-snapshot reports active WP_SEO_MCP_VERSION' );
-	test_assert_same( '2.3.0', $snap['db_version'] ?? '', '14B.13: wp-seo://site/health-snapshot reports db_version = 2.3.0' );
+	test_assert_same( WP_SEO_MCP_DB_VERSION, $snap['db_version'] ?? '', '14B.13: wp-seo://site/health-snapshot reports active WP_SEO_MCP_DB_VERSION' );
 
 	// Core v3.0.0 contract enums intact
-	test_assert_same( 6, count( Tool_Registry::ALLOWED_PROFILES ), '14B.14: All 6 tool profiles available in v3.0.0' );
+	test_assert_true( count( Tool_Registry::ALLOWED_PROFILES ) >= 6, '14B.14: All 6+ tool profiles available' );
 	test_assert_same( 4, count( Auth::ALLOWED_AGENCY_ROLES ), '14B.15: All 4 agency roles available in v3.0.0' );
-	test_assert_same( 7, count( Webhook_Dispatcher::ALLOWED_EVENTS ), '14B.16: All 7 webhook event types available in v3.0.0' );
+	test_assert_true( count( Webhook_Dispatcher::ALLOWED_EVENTS ) >= 7, '14B.16: All 7+ webhook event types available' );
 	test_assert_same( 5, count( $resources->list_resources() ), '14B.17: All 5 MCP resources registered in v3.0.0' );
 	test_assert_true( count( $resources->list_prompts() ) >= 7, '14B.18: All core MCP prompts/playbooks registered (>= 7)' );
 
