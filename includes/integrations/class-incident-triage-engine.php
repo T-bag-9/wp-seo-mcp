@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace WP_SEO_MCP\Integrations;
 
 use WP_Error;
+use WP_Post;
 use WP_SEO_MCP\Adapters\Native_Adapter;
 use WP_SEO_MCP\Adapters\SEO_Adapter_Interface;
 use WP_SEO_MCP\Helpers\Path_Normalizer;
@@ -411,7 +412,19 @@ class Incident_Triage_Engine {
 			$drifted = [];
 			$has_rendered_noindex_drift = false;
 
-			foreach ( array_slice( $candidate_ids, 0, self::MAX_RENDERED_CHECKS ) as $cid ) {
+			$renderable_ids = [];
+			foreach ( $candidate_ids as $cid ) {
+				$cpost = get_post( $cid );
+				if ( $cpost instanceof WP_Post && 'attachment' === $cpost->post_type ) {
+					continue;
+				}
+				$renderable_ids[] = $cid;
+				if ( count( $renderable_ids ) >= self::MAX_RENDERED_CHECKS ) {
+					break;
+				}
+			}
+
+			foreach ( $renderable_ids as $cid ) {
 				if ( ( microtime( true ) - $started_at ) >= $time_budget_sec ) {
 					$budget_exceeded  = true;
 					$skipped_stages[] = 'rendered_html_drift';
@@ -682,7 +695,7 @@ class Incident_Triage_Engine {
 		$safe = [];
 		foreach ( $list as $cand_id ) {
 			$check = $this->guard->validate_post_access( $cand_id, false );
-			if ( ! is_wp_error( $check ) ) {
+			if ( ! is_wp_error( $check ) && 'attachment' !== $check->post_type ) {
 				$safe[] = $cand_id;
 				if ( count( $safe ) >= self::MAX_CANDIDATE_POSTS ) {
 					break;

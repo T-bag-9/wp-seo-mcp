@@ -37,6 +37,35 @@ function run_v420_keyword_wave_c_tests(): void {
 		'allowed_post_types' => [ 'post', 'page', 'product' ],
 	] );
 
+	// Ensure CLI test runner has sodium polyfill if host PHP lacks libsodium/OpenSSL.
+	if ( ! function_exists( 'sodium_crypto_secretbox' ) && ! function_exists( 'openssl_encrypt' ) ) {
+		if ( ! defined( 'SODIUM_CRYPTO_SECRETBOX_NONCEBYTES' ) ) {
+			define( 'SODIUM_CRYPTO_SECRETBOX_NONCEBYTES', 24 );
+		}
+		eval( '
+			function sodium_crypto_secretbox( string $msg, string $nonce, string $key ): string {
+				$pad = "";
+				for ( $i = 0; strlen( $pad ) < strlen( $msg ); $i++ ) {
+					$pad .= hash( "sha256", $key . $nonce . $i, true );
+				}
+				$ct  = $msg ^ substr( $pad, 0, strlen( $msg ) );
+				$mac = hash_hmac( "sha256", $nonce . $ct, $key, true );
+				return $mac . $ct;
+			}
+			function sodium_crypto_secretbox_open( string $box, string $nonce, string $key ) {
+				if ( strlen( $box ) < 32 ) { return false; }
+				$mac = substr( $box, 0, 32 );
+				$ct  = substr( $box, 32 );
+				if ( ! hash_equals( $mac, hash_hmac( "sha256", $nonce . $ct, $key, true ) ) ) { return false; }
+				$pad = "";
+				for ( $i = 0; strlen( $pad ) < strlen( $ct ); $i++ ) {
+					$pad .= hash( "sha256", $key . $nonce . $i, true );
+				}
+				return $ct ^ substr( $pad, 0, strlen( $ct ) );
+			}
+		' );
+	}
+
 	// -------------------------------------------------------------------------
 	// 1. Serper_Provider: Vault encryption, capability guard, SERP/PAA, 24h cache & DNS Pinning
 	// -------------------------------------------------------------------------
@@ -98,6 +127,9 @@ function run_v420_keyword_wave_c_tests(): void {
 	Webhook_Dispatcher::set_dns_resolver( null );
 
 	test_assert_true( ! is_wp_error( $serp_res ) && 'serper' === ( $serp_res['provider'] ?? '' ), 'WC.5: Serper_Provider returns parsed SERP overview' );
+	if ( is_wp_error( $serp_res ) ) {
+		return;
+	}
 	test_assert_same( 'ir', $serp_res['gl'] ?? '', 'WC.6: Maps Persian/2364 to gl=ir' );
 	test_assert_same( 'fa', $serp_res['hl'] ?? '', 'WC.7: Maps Persian/2364 to hl=fa' );
 	test_assert_same( false, $serp_res['cached'] ?? true, 'WC.8: First Serper call is uncached' );

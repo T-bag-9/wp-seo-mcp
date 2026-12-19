@@ -1,6 +1,6 @@
 # WP SEO MCP - Integrations, Engines & Helpers
 
-> Auto-generated on 2026-12-18 20:16:03 UTC (38 files).
+> Auto-generated on 2026-12-19 14:37:28 UTC (38 files).
 
 ## `includes/helpers/class-content-quality-analyzer.php` [SKELETON]
 

@@ -278,6 +278,7 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 		public string $options = 'wp_options';
 		public string $posts = 'wp_posts';
 		public string $postmeta = 'wp_postmeta';
+		public string $termmeta = 'wp_termmeta';
 		public int $insert_id = 0;
 		public array $tables = [
 			'wp_seo_mcp_logs'                 => [],
@@ -767,6 +768,101 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 					}
 				}
 				return $res;
+			}
+			if ( preg_match( "/SELECT option_value FROM wp_options WHERE option_name LIKE '([^']+)' LIMIT (\d+)/i", $query, $m ) ) {
+				$prefix = rtrim( str_replace( '\\_', '_', stripslashes( $m[1] ) ), '%' );
+				$limit  = max( 1, (int) $m[2] );
+				$res    = [];
+				foreach ( ( $GLOBALS['wp_test_options'] ?? [] ) as $k => $v ) {
+					if ( 0 === strpos( (string) $k, $prefix ) ) {
+						$res[] = $v;
+						if ( count( $res ) >= $limit ) {
+							break;
+						}
+					}
+				}
+				return $res;
+			}
+			if ( preg_match( "/SELECT meta_value FROM wp_postmeta WHERE meta_key IN \(([^)]+)\) LIMIT (\d+)/i", $query, $m ) ) {
+				$limit = max( 1, (int) $m[2] );
+				$keys  = [];
+				if ( preg_match_all( "/'([^']*)'/", $m[1], $km ) ) {
+					foreach ( $km[1] as $rk ) {
+						$keys[ stripslashes( $rk ) ] = true;
+					}
+				}
+				$res = [];
+				foreach ( ( $GLOBALS['wp_test_post_meta'] ?? [] ) as $pid => $meta ) {
+					if ( ! is_array( $meta ) ) {
+						continue;
+					}
+					foreach ( $meta as $mk => $mv ) {
+						if ( isset( $keys[ (string) $mk ] ) ) {
+							$res[] = is_scalar( $mv ) ? (string) $mv : (string) wp_json_encode( $mv );
+							if ( count( $res ) >= $limit ) {
+								return $res;
+							}
+						}
+					}
+				}
+				return $res;
+			}
+			if ( preg_match( "/SELECT meta_value FROM wp_termmeta WHERE meta_key IN \(([^)]+)\) LIMIT (\d+)/i", $query, $m ) ) {
+				$limit = max( 1, (int) $m[2] );
+				$keys  = [];
+				if ( preg_match_all( "/'([^']*)'/", $m[1], $km ) ) {
+					foreach ( $km[1] as $rk ) {
+						$keys[ stripslashes( $rk ) ] = true;
+					}
+				}
+				$res = [];
+				foreach ( ( $GLOBALS['wp_test_term_meta'] ?? [] ) as $tid => $meta ) {
+					if ( ! is_array( $meta ) ) {
+						continue;
+					}
+					foreach ( $meta as $mk => $mv ) {
+						if ( isset( $keys[ (string) $mk ] ) ) {
+							$res[] = is_scalar( $mv ) ? (string) $mv : (string) wp_json_encode( $mv );
+							if ( count( $res ) >= $limit ) {
+								return $res;
+							}
+						}
+					}
+				}
+				return $res;
+			}
+			if ( preg_match( "/SELECT pm\.meta_value FROM wp_postmeta pm INNER JOIN wp_posts p ON p\.ID = pm\.post_id WHERE pm\.meta_key = '_elementor_data'.*LIMIT (\d+)(?:\s+OFFSET\s+(\d+))?/i", $query, $m ) ) {
+				$limit  = max( 1, (int) $m[1] );
+				$offset = isset( $m[2] ) ? max( 0, (int) $m[2] ) : 0;
+				$res    = [];
+				foreach ( ( $GLOBALS['wp_test_post_meta'] ?? [] ) as $pid => $meta ) {
+					$post = $GLOBALS['wp_test_posts'][ (int) $pid ] ?? null;
+					if ( ! $post instanceof WP_Post || 'revision' === $post->post_type || in_array( $post->post_status, [ 'trash', 'auto-draft', 'inherit' ], true ) ) {
+						continue;
+					}
+					if ( isset( $meta['_elementor_data'] ) && is_string( $meta['_elementor_data'] ) && '' !== $meta['_elementor_data'] ) {
+						$res[] = $meta['_elementor_data'];
+					}
+				}
+				return array_slice( $res, $offset, $limit );
+			}
+			if ( preg_match( "/SELECT post_content FROM wp_posts WHERE post_type NOT IN .* LIMIT (\d+)(?:\s+OFFSET\s+(\d+))?/i", $query, $m ) ) {
+				$limit    = max( 1, (int) $m[1] );
+				$offset   = isset( $m[2] ) ? max( 0, (int) $m[2] ) : 0;
+				$excluded = [ 'revision', 'attachment', 'nav_menu_item', 'oembed_cache', 'customize_changeset', 'wp_navigation' ];
+				$res      = [];
+				foreach ( ( $GLOBALS['wp_test_posts'] ?? [] ) as $post ) {
+					if ( ! $post instanceof WP_Post ) {
+						continue;
+					}
+					if ( in_array( $post->post_type, $excluded, true ) || in_array( $post->post_status, [ 'trash', 'auto-draft' ], true ) ) {
+						continue;
+					}
+					if ( '' !== (string) $post->post_content ) {
+						$res[] = (string) $post->post_content;
+					}
+				}
+				return array_slice( $res, $offset, $limit );
 			}
 			if ( preg_match( "/SELECT product_id FROM wp_wc_product_meta_lookup WHERE product_id IN \(([^)]+)\)/i", $query, $m ) ) {
 				$wanted = array_flip( array_map( 'intval', explode( ',', $m[1] ) ) );

@@ -1,6 +1,6 @@
 # WP SEO MCP - Directory Tree
 
-> Auto-generated on 2026-12-18 20:16:03 UTC. Do not edit manually.
+> Auto-generated on 2026-12-19 14:37:28 UTC. Do not edit manually.
 
 ```text
 wp-seo-mcp/

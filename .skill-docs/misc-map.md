@@ -1,6 +1,6 @@
 # WP SEO MCP - Additional Files
 
-> Auto-generated on 2026-12-18 20:16:03 UTC (7 files).
+> Auto-generated on 2026-12-19 14:37:28 UTC (7 files).
 
 ## `includes/performance/class-cloudflare-byok-client.php` [SKELETON]
 
@@ -95,6 +95,8 @@ class Perf_LCP_Media_Engine {
     public function audit_persian_fonts(string $url, int $post_id = 0, ?string $prefetched_html = null): array;
     /** Audit oversized image attachments (>= $min_kb or width > 2560px). */
     public function audit_oversized_media(int $min_kb = 300, int $limit = 30): array;
+    /** Read-only audit of potentially unused image attachments across WordPress, */
+    public function audit_unused_media(int $limit = 20, int $page = 1, float $time_budget_sec = 8.0): array;
 }
 ```
 

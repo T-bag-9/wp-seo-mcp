@@ -1,6 +1,6 @@
 # WP SEO MCP - Core Contracts, Interfaces & Bootstrap
 
-> Auto-generated on 2026-12-18 20:16:03 UTC (7 files).
+> Auto-generated on 2026-12-19 14:37:28 UTC (7 files).
 
 ## `includes/adapters/interface-redirect-adapter.php` [FULL CONTRACT]
 

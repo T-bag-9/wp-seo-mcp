@@ -292,6 +292,71 @@ function run_v550_stabilization_and_admin_sync_tests(): void {
 	$zip_src = (string) file_get_contents( WP_SEO_MCP_DIR . 'bin/build-zip.php' );
 	test_assert_true( false !== strpos( $zip_src, 'repomix-output.xml' ), 'V550.43: build-zip excludes repomix-output.xml' );
 
+	// 11. Unused media read-only audit (audit_assets_and_lcp action=audit_unused_media).
+	$GLOBALS['wp_test_posts']     = [];
+	$GLOBALS['wp_test_post_meta'] = [];
+	$GLOBALS['wp_test_term_meta'] = [];
+
+	// Create 8 image attachments: 7 used across different surfaces + 1 truly unused.
+	$att_defs = [
+		5101 => [ 'title' => 'Featured Img', 'file' => '2026/12/featured.webp', 'size' => 50000 ],
+		5102 => [ 'title' => 'Woo Gallery Img', 'file' => '2026/12/gallery.webp', 'size' => 60000 ],
+		5103 => [ 'title' => 'Elementor ID Img', 'file' => '2026/12/el-id.webp', 'size' => 70000 ],
+		5104 => [ 'title' => 'Elementor URL Img', 'file' => '2026/12/el-url.webp', 'size' => 80000 ],
+		5105 => [ 'title' => 'Content Block Img', 'file' => '2026/12/content-persian-عکس.webp', 'size' => 90000 ],
+		5106 => [ 'title' => 'WoodMart Logo', 'file' => '2026/12/woodmart-logo.png', 'size' => 100000 ],
+		5107 => [ 'title' => 'Term Thumb + OG', 'file' => '2026/12/term-og.webp', 'size' => 110000 ],
+		5108 => [ 'title' => 'Orphan Unused Img', 'file' => '2026/12/orphan-unused.png', 'size' => 256000 ],
+	];
+	foreach ( $att_defs as $aid => $adef ) {
+		$GLOBALS['wp_test_posts'][ $aid ] = new WP_Post( [
+			'ID'             => $aid,
+			'post_type'      => 'attachment',
+			'post_status'    => 'inherit',
+			'post_mime_type' => 'image/webp',
+			'post_title'     => $adef['title'],
+			'post_date'      => '2026-12-18 10:00:00',
+		] );
+		$GLOBALS['wp_test_post_meta'][ $aid ]['_wp_attached_file']       = $adef['file'];
+		$GLOBALS['wp_test_post_meta'][ $aid ]['_wp_attachment_metadata'] = [
+			'file'     => $adef['file'],
+			'width'    => 1200,
+			'height'   => 800,
+			'filesize' => $adef['size'],
+		];
+	}
+
+	// Reference 5101..5107 across all WordPress/Elementor/WoodMart/Woo/SEO surfaces.
+	$GLOBALS['wp_test_posts'][6001] = new WP_Post( [
+		'ID'           => 6001,
+		'post_type'    => 'page',
+		'post_status'  => 'publish',
+		'post_content' => '<p><img src="https://example.com/wp-content/uploads/2026/12/content-persian-%D8%B9%DA%A9%D8%B3.webp" /></p>',
+	] );
+	$GLOBALS['wp_test_post_meta'][6001]['_thumbnail_id']          = '5101';
+	$GLOBALS['wp_test_post_meta'][6001]['_product_image_gallery'] = '5102';
+	$GLOBALS['wp_test_post_meta'][6001]['_elementor_data']        = (string) wp_json_encode( [
+		[
+			'id'       => 'el1',
+			'elType'   => 'widget',
+			'settings' => [
+				'image'            => [ 'id' => 5103, 'url' => 'https://example.com/wp-content/uploads/2026/12/other.webp' ],
+				'background_image' => [ 'url' => 'https://example.com/wp-content/uploads/2026/12/el-url.webp' ],
+			],
+		],
+	] );
+	update_option( 'xts-woodmart-options', [ 'logo' => [ 'id' => 5106, 'url' => 'https://example.com/wp-content/uploads/2026/12/woodmart-logo.png' ] ] );
+	$GLOBALS['wp_test_term_meta'][301]['thumbnail_id'] = '5107';
+
+	$tool_lcp = new \WP_SEO_MCP\Tools\Tool_Assets_LCP( $guard );
+	$unused_r = $tool_lcp->handle( [ 'action' => 'audit_unused_media', 'limit' => 20, 'page' => 1 ] );
+	test_assert_true( ! is_wp_error( $unused_r ) && true === ( $unused_r['advisory_only'] ?? false ), 'V550.44: audit_unused_media returns advisory_only read-only result' );
+	test_assert_same( 8, (int) ( $unused_r['scanned_attachments'] ?? 0 ), 'V550.45: audit_unused_media scanned all 8 attachments' );
+	test_assert_same( 7, (int) ( $unused_r['used_count'] ?? 0 ), 'V550.46: audit_unused_media recognized all 7 referenced images across WP/Elementor/WoodMart/Woo/TermMeta' );
+	test_assert_same( 1, (int) ( $unused_r['unused_count'] ?? 0 ), 'V550.47: audit_unused_media flagged only the 1 truly unused attachment' );
+	test_assert_same( 5108, (int) ( $unused_r['items'][0]['attachment_id'] ?? 0 ), 'V550.48: audit_unused_media returned attachment #5108' );
+	test_assert_same( 250.0, (float) ( $unused_r['reclaimable_kb'] ?? 0.0 ), 'V550.49: audit_unused_media calculated reclaimable_kb accurately' );
+
 	printf(
 		"v5.5.0 Stabilization & Admin Sync -> PASS: %d | FAIL: %d\n",
 		$GLOBALS['wp_test_stats']['passed'] - $before_pass,

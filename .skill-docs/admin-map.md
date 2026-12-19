@@ -1,6 +1,6 @@
 # WP SEO MCP - Admin Settings & Preview Renderer
 
-> Auto-generated on 2026-12-18 20:16:03 UTC (2 files).
+> Auto-generated on 2026-12-19 14:37:28 UTC (2 files).
 
 ## `admin/class-settings-page.php` [SKELETON]
 

@@ -30,7 +30,7 @@ class Tool_Assets_LCP {
 	public function register( Tool_Registry $registry ): void {
 		$registry->register(
 			'audit_assets_and_lcp',
-			'Audit page LCP/CLS image signals, plugin/theme/third-party script & stylesheet attribution, Persian/RTL font bottlenecks, and oversized media attachments.',
+			'Audit page LCP/CLS image signals, plugin/theme/third-party script & stylesheet attribution, Persian/RTL font bottlenecks, oversized media, and unused media attachments.',
 			[
 				'type'                 => 'object',
 				'additionalProperties' => false,
@@ -42,6 +42,7 @@ class Tool_Assets_LCP {
 							'audit_page_assets',
 							'audit_persian_fonts',
 							'audit_oversized_media',
+							'audit_unused_media',
 							'full_page_audit',
 						],
 						'description' => 'LCP/asset/font/media diagnostic action to perform.',
@@ -67,7 +68,13 @@ class Tool_Assets_LCP {
 						'minimum'     => 1,
 						'maximum'     => 50,
 						'default'     => 20,
-						'description' => 'Max oversized media items to return (1..50, default 20).',
+						'description' => 'Max oversized or unused media items to return (1..50, default 20).',
+					],
+					'page'    => [
+						'type'        => 'integer',
+						'minimum'     => 1,
+						'default'     => 1,
+						'description' => 'Pagination page number for audit_unused_media (default 1).',
 					],
 				],
 				'required'             => [ 'action' ],
@@ -97,11 +104,19 @@ class Tool_Assets_LCP {
 		$post_id = max( 0, (int) ( $args['post_id'] ?? 0 ) );
 		$min_kb  = max( 50, min( 5000, (int) ( $args['min_kb'] ?? 300 ) ) );
 		$limit   = max( 1, min( 50, (int) ( $args['limit'] ?? 20 ) ) );
+		$page    = max( 1, (int) ( $args['page'] ?? 1 ) );
 
 		if ( 'audit_oversized_media' === $action ) {
 			return array_merge(
 				[ 'action' => $action ],
 				$this->engine->audit_oversized_media( $min_kb, $limit )
+			);
+		}
+
+		if ( 'audit_unused_media' === $action ) {
+			return array_merge(
+				[ 'action' => $action ],
+				$this->engine->audit_unused_media( $limit, $page )
 			);
 		}
 
@@ -166,7 +181,7 @@ class Tool_Assets_LCP {
 			default:
 				return new WP_Error(
 					'mcp_invalid_action',
-					'Invalid action. Use audit_page_lcp_cls, audit_page_assets, audit_persian_fonts, audit_oversized_media, or full_page_audit.'
+					'Invalid action. Use audit_page_lcp_cls, audit_page_assets, audit_persian_fonts, audit_oversized_media, audit_unused_media, or full_page_audit.'
 				);
 		}
 	}

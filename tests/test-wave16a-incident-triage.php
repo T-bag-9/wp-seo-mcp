@@ -326,4 +326,44 @@ function run_wave16a_incident_triage_tests(): void {
 	$p_post = $resources->get_prompt( 'incident_response_workflow', [ 'post_id' => 1601, 'days' => 14, 'search_scope' => 'generativeAi' ] );
 	$t_post = (string) ( $p_post['messages'][0]['content']['text'] ?? '' );
 	test_assert_true( false !== strpos( $t_post, 'post_id=1601' ) && false !== strpos( $t_post, 'generativeAi' ), '16A.12: incident_response_workflow embeds post_id and search_scope' );
+
+	// =========================================================================
+	// 9. Attachment posts are skipped from candidate_ids and rendered_checks
+	// =========================================================================
+	$GLOBALS['wp_test_posts'][1604] = new WP_Post(
+		[ 'ID' => 1604, 'post_type' => 'attachment', 'post_status' => 'inherit', 'post_name' => 'hero-banner', 'post_title' => 'Hero Banner Image' ]
+	);
+	$GLOBALS['wpdb']->tables['wp_seo_mcp_logs'] = [];
+	$logger->record( 'update_media_alt', 1604, 'media:alt_text', '', 'توضیح تصویر جدید', Audit_Logger::STATUS_APPLIED );
+	$logger->record( 'update_seo_metadata', 1601, 'seo:title', 'قدیمی', 'عنوان ذخیره شده سئو', Audit_Logger::STATUS_APPLIED );
+
+	$GLOBALS['wp_test_http_queue'] = [
+		[
+			'response' => [ 'code' => 200 ],
+			'body'     => '<!DOCTYPE html><html><head><title>عنوان ذخیره شده سئو</title><meta name="robots" content="index, follow"></head><body><main><h1>تست</h1><p>متن صفحه</p></main></body></html>',
+		],
+	];
+
+	$att_site_res = $tool->handle(
+		[
+			'action'                 => 'incident_triage',
+			'curr_end'               => $end_date,
+			'include_rendered_check' => true,
+		]
+	);
+	$att_checked_ids = array_column( (array) ( $att_site_res['rendered_checks'] ?? [] ), 'post_id' );
+	test_assert_true( ! in_array( 1604, $att_checked_ids, true ), '16A.13: Site-wide rendered_checks skips attachment post_id from recent mutations' );
+	test_assert_same( [ 1601 ], $att_checked_ids, '16A.13: Site-wide rendered_checks only inspects real content post_id (1601)' );
+	test_assert_same( 1, (int) ( $att_site_res['signals_summary']['rendered_checks_run'] ?? -1 ), '16A.13: rendered_checks_run counts only non-attachment pages' );
+
+	$att_direct_res = $tool->handle(
+		[
+			'action'                 => 'incident_triage',
+			'post_id'                => 1604,
+			'curr_end'               => $end_date,
+			'include_rendered_check' => true,
+		]
+	);
+	test_assert_same( 0, (int) ( $att_direct_res['signals_summary']['rendered_checks_run'] ?? -1 ), '16A.14: Direct attachment post_id skips rendered_checks cleanly' );
+	test_assert_same( [], $att_direct_res['rendered_checks'] ?? null, '16A.14: Direct attachment post_id returns empty rendered_checks array' );
 }

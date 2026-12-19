@@ -686,6 +686,603 @@ class Perf_LCP_Media_Engine {
 	}
 
 	/**
+	 * Read-only audit of potentially unused image attachments across WordPress,
+	 * Gutenberg, Classic HTML, Elementor (Classic + Atomic V4 + templates),
+	 * WoodMart options/headers, WooCommerce galleries/categories, and SEO social meta.
+	 *
+	 * @return array<string, mixed>
+	 */
+	public function audit_unused_media( int $limit = 20, int $page = 1, float $time_budget_sec = 8.0 ): array {
+		$started_at      = microtime( true );
+		$time_budget_sec = max( 0.5, min( 30.0, $time_budget_sec ) );
+		$limit           = max( 1, min( 50, $limit ) );
+		$page            = max( 1, $page );
+
+		$refs            = $this->collect_media_references( $started_at, $time_budget_sec );
+		$used_ids        = $refs['ids'];
+		$used_paths      = $refs['paths'];
+		$budget_exceeded = ! empty( $refs['budget_exceeded'] );
+
+		$q = new WP_Query(
+			[
+				'post_type'      => 'attachment',
+				'post_status'    => 'inherit',
+				'post_mime_type' => 'image',
+				'posts_per_page' => 500,
+				'orderby'        => 'ID',
+				'order'          => 'DESC',
+				'no_found_rows'  => true,
+			]
+		);
+
+		$posts             = is_array( $q->posts ?? null ) ? $q->posts : [];
+		$scanned           = 0;
+		$used_count        = 0;
+		$unused_all        = [];
+		$reclaimable_bytes = 0;
+
+		foreach ( $posts as $att ) {
+			if ( ( microtime( true ) - $started_at ) >= $time_budget_sec ) {
+				$budget_exceeded = true;
+				break;
+			}
+			if ( ! is_object( $att ) || empty( $att->ID ) ) {
+				continue;
+			}
+			$att_id = (int) $att->ID;
+			$scanned++;
+
+			$meta          = get_post_meta( $att_id, '_wp_attachment_metadata', true );
+			$meta          = is_array( $meta ) ? $meta : [];
+			$attached_file = (string) get_post_meta( $att_id, '_wp_attached_file', true );
+			$att_url       = function_exists( 'wp_get_attachment_url' ) ? (string) wp_get_attachment_url( $att_id ) : '';
+
+			if ( $this->is_attachment_referenced( $att_id, $meta, $attached_file, $att_url, $used_ids, $used_paths ) ) {
+				$used_count++;
+				continue;
+			}
+
+			$bytes = (int) ( $meta['filesize'] ?? 0 );
+			if ( $bytes <= 0 && function_exists( 'get_attached_file' ) ) {
+				$disk_file = (string) get_attached_file( $att_id );
+				if ( '' !== $disk_file && file_exists( $disk_file ) ) {
+					$fs = @filesize( $disk_file );
+					if ( false !== $fs ) {
+						$bytes = (int) $fs;
+					}
+				}
+			}
+
+			$reclaimable_bytes += max( 0, $bytes );
+			$unused_all[]       = [
+				'attachment_id' => $att_id,
+				'title'         => (string) ( $att->post_title ?? '' ),
+				'url'           => $att_url,
+				'attached_file' => $attached_file,
+				'mime_type'     => (string) ( $att->post_mime_type ?? '' ),
+				'post_parent'   => (int) ( $att->post_parent ?? 0 ),
+				'uploaded_at'   => (string) ( $att->post_date ?? '' ),
+				'width'         => (int) ( $meta['width'] ?? 0 ),
+				'height'        => (int) ( $meta['height'] ?? 0 ),
+				'size_bytes'    => $bytes,
+				'size_kb'       => round( $bytes / 1024, 1 ),
+				'confidence'    => ! empty( $refs['scan_truncated'] ) ? 0.7 : 0.85,
+			];
+		}
+
+		usort( $unused_all, static fn( array $a, array $b ): int => $b['size_bytes'] <=> $a['size_bytes'] );
+
+		$total_unused = count( $unused_all );
+		$total_pages  = max( 1, (int) ceil( $total_unused / $limit ) );
+		$offset       = ( $page - 1 ) * $limit;
+		$items        = array_slice( $unused_all, $offset, $limit );
+
+		$reclaimable_kb = round( $reclaimable_bytes / 1024, 1 );
+		$reclaimable_mb = round( $reclaimable_bytes / 1048576, 2 );
+
+		$scan_truncated = ! empty( $refs['scan_truncated'] ) || $budget_exceeded || $scanned >= 500;
+		$elapsed_ms     = (int) round( ( microtime( true ) - $started_at ) * 1000 );
+
+		$findings = [];
+		if ( $total_unused > 0 ) {
+			$findings[] = Finding_Formatter::make(
+				'media-unused-' . $total_unused,
+				'unused_media_candidates_detected',
+				$reclaimable_mb >= 10.0 ? 'medium' : 'low',
+				$scan_truncated ? 0.7 : 0.85,
+				[],
+				[
+					'unused_count'   => $total_unused,
+					'reclaimable_kb' => $reclaimable_kb,
+					'reclaimable_mb' => $reclaimable_mb,
+					'scan_truncated' => $scan_truncated,
+					'top_item'       => $unused_all[0],
+				],
+				[
+					'summary' => sprintf(
+						'Found %d potentially unused image(s) totaling %.2f MB. Advisory read-only list — verify backup and dynamic CSS/theme usage before manual deletion.',
+						$total_unused,
+						$reclaimable_mb
+					),
+				],
+				false
+			);
+		}
+
+		return [
+			'advisory_only'       => true,
+			'scanned_attachments' => $scanned,
+			'used_count'          => $used_count,
+			'unused_count'        => $total_unused,
+			'reclaimable_bytes'   => $reclaimable_bytes,
+			'reclaimable_kb'      => $reclaimable_kb,
+			'reclaimable_mb'      => $reclaimable_mb,
+			'page'                => $page,
+			'limit'               => $limit,
+			'total_pages'         => $total_pages,
+			'scan_truncated'      => $scan_truncated,
+			'partial'             => $budget_exceeded,
+			'budget_exceeded'     => $budget_exceeded,
+			'time_budget_sec'     => $time_budget_sec,
+			'elapsed_ms'          => $elapsed_ms,
+			'sources_checked'     => $refs['sources_checked'],
+			'safety_note'         => 'Read-only advisory scan. Always take a backup and check dynamic CSS, third-party widgets, or external embeds before deleting files.',
+			'items'               => $items,
+			'findings'            => $findings,
+		];
+	}
+
+	/**
+	 * Collect referenced attachment IDs and upload paths across WordPress, Elementor,
+	 * WoodMart, WooCommerce, and SEO plugin metadata (bounded for shared hosting).
+	 *
+	 * @return array{ids: array<int, true>, paths: array<string, true>, sources_checked: array<int, string>, scan_truncated: bool, budget_exceeded: bool}
+	 */
+	private function collect_media_references( float $started_at = 0.0, float $time_budget_sec = 8.0 ): array {
+		global $wpdb;
+
+		if ( $started_at <= 0.0 ) {
+			$started_at = microtime( true );
+		}
+		$ids             = [];
+		$paths           = [];
+		$sources_checked = [ 'site_identity_and_theme_options', 'seo_global_options' ];
+		$scan_truncated  = false;
+		$budget_exceeded = false;
+
+		// 1. Site identity & active theme / WoodMart options.
+		foreach ( [ 'site_icon', 'custom_logo' ] as $id_opt ) {
+			$val = (int) get_option( $id_opt, 0 );
+			if ( $val > 0 ) {
+				$ids[ $val ] = true;
+			}
+		}
+
+		$stylesheet  = (string) get_option( 'stylesheet', '' );
+		$option_keys = [
+			'xts-woodmart-options',
+			'whb_default_header',
+			'rank-math-options-titles',
+			'wpseo_titles',
+			'wpseo_social',
+			'seopress_social_option_name',
+			'aioseo_options',
+		];
+		if ( '' !== $stylesheet ) {
+			$option_keys[] = 'theme_mods_' . $stylesheet;
+		}
+		foreach ( $option_keys as $opt_key ) {
+			$opt_val = get_option( $opt_key, null );
+			if ( null !== $opt_val && '' !== $opt_val && false !== $opt_val ) {
+				$this->extract_references_from_mixed( $opt_val, $ids, $paths );
+			}
+		}
+
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+			return [
+				'ids'             => $ids,
+				'paths'           => $paths,
+				'sources_checked' => $sources_checked,
+				'scan_truncated'  => $scan_truncated,
+				'budget_exceeded' => $budget_exceeded,
+			];
+		}
+
+		// Additional WoodMart Header Builder options (whb_*).
+		if ( ! empty( $wpdb->options ) ) {
+			$whb_like = $wpdb->esc_like( 'whb_' ) . '%';
+			$whb_vals = $wpdb->get_col(
+				$wpdb->prepare(
+					"SELECT option_value FROM {$wpdb->options} WHERE option_name LIKE %s LIMIT %d",
+					$whb_like,
+					20
+				)
+			);
+			if ( is_array( $whb_vals ) ) {
+				foreach ( $whb_vals as $raw_whb ) {
+					$unser = function_exists( 'maybe_unserialize' ) ? maybe_unserialize( $raw_whb ) : $raw_whb;
+					$this->extract_references_from_mixed( $unser, $ids, $paths );
+				}
+			}
+		}
+
+		// 2. Post meta: featured images, WooCommerce galleries, and SEO OG/Twitter images.
+		if ( ! empty( $wpdb->postmeta ) ) {
+			$sources_checked[] = 'post_meta_thumbnails_galleries_seo';
+			$meta_keys         = [
+				'_thumbnail_id',
+				'_product_image_gallery',
+				'rank_math_facebook_image_id',
+				'rank_math_twitter_image_id',
+				'rank_math_facebook_image',
+				'rank_math_twitter_image',
+				'_yoast_wpseo_opengraph-image-id',
+				'_yoast_wpseo_twitter-image-id',
+				'_yoast_wpseo_opengraph-image',
+				'_yoast_wpseo_twitter-image',
+				'_seopress_social_fb_img_attachment_id',
+				'_seopress_social_twitter_img_attachment_id',
+				'_seopress_social_fb_img',
+				'_seopress_social_twitter_img',
+			];
+			$placeholders = implode( ', ', array_fill( 0, count( $meta_keys ), '%s' ) );
+			$meta_vals    = $wpdb->get_col(
+				$wpdb->prepare(
+					"SELECT meta_value FROM {$wpdb->postmeta} WHERE meta_key IN ({$placeholders}) LIMIT %d",
+					...array_merge( $meta_keys, [ 5000 ] )
+				)
+			);
+			if ( is_array( $meta_vals ) ) {
+				if ( count( $meta_vals ) >= 5000 ) {
+					$scan_truncated = true;
+				}
+				foreach ( $meta_vals as $mv ) {
+					$mv_str = trim( (string) $mv );
+					if ( '' === $mv_str ) {
+						continue;
+					}
+					if ( preg_match( '/^\d+(?:\s*,\s*\d+)*$/', $mv_str ) ) {
+						foreach ( explode( ',', $mv_str ) as $id_part ) {
+							$int_id = (int) trim( $id_part );
+							if ( $int_id > 0 ) {
+								$ids[ $int_id ] = true;
+							}
+						}
+					} else {
+						$this->extract_references_from_text( $mv_str, $ids, $paths, false );
+					}
+				}
+			}
+		}
+
+		// 3. Term meta: WooCommerce category thumbnails & SEO term social images.
+		if ( ! empty( $wpdb->termmeta ) ) {
+			$sources_checked[] = 'term_meta_thumbnails_seo';
+			$tkeys             = [ 'thumbnail_id', 'image', 'rank_math_facebook_image_id', 'rank_math_twitter_image_id' ];
+			$tplaceholders     = implode( ', ', array_fill( 0, count( $tkeys ), '%s' ) );
+			$tvals             = $wpdb->get_col(
+				$wpdb->prepare(
+					"SELECT meta_value FROM {$wpdb->termmeta} WHERE meta_key IN ({$tplaceholders}) LIMIT %d",
+					...array_merge( $tkeys, [ 2000 ] )
+				)
+			);
+			if ( is_array( $tvals ) ) {
+				if ( count( $tvals ) >= 2000 ) {
+					$scan_truncated = true;
+				}
+				foreach ( $tvals as $tv ) {
+					$tv_str = trim( (string) $tv );
+					if ( ctype_digit( $tv_str ) && (int) $tv_str > 0 ) {
+						$ids[ (int) $tv_str ] = true;
+					} elseif ( '' !== $tv_str ) {
+						$this->extract_references_from_text( $tv_str, $ids, $paths, false );
+					}
+				}
+			}
+		}
+
+		// 4. Elementor _elementor_data (batched to avoid shared-hosting memory spikes).
+		if ( ! empty( $wpdb->postmeta ) && ! empty( $wpdb->posts ) && ! $budget_exceeded ) {
+			$sources_checked[] = 'elementor_data_and_templates';
+			$el_batch_size     = 50;
+			$el_max_rows       = 1000;
+			$el_offset         = 0;
+
+			while ( $el_offset < $el_max_rows ) {
+				if ( ( microtime( true ) - $started_at ) >= $time_budget_sec ) {
+					$budget_exceeded = true;
+					$scan_truncated  = true;
+					break;
+				}
+				$el_rows = $wpdb->get_col(
+					$wpdb->prepare(
+						"SELECT pm.meta_value FROM {$wpdb->postmeta} pm INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_key = %s AND p.post_type != %s AND p.post_status NOT IN ('trash', 'auto-draft', 'inherit') LIMIT %d OFFSET %d",
+						'_elementor_data',
+						'revision',
+						$el_batch_size,
+						$el_offset
+					)
+				);
+				if ( ! is_array( $el_rows ) || empty( $el_rows ) ) {
+					break;
+				}
+				$row_count = count( $el_rows );
+				foreach ( $el_rows as $el_json ) {
+					if ( is_string( $el_json ) && '' !== $el_json ) {
+						$this->extract_references_from_text( $el_json, $ids, $paths, true );
+					}
+					unset( $el_json );
+				}
+				unset( $el_rows );
+				$el_offset += $row_count;
+				if ( $row_count < $el_batch_size ) {
+					break;
+				}
+				if ( $el_offset >= $el_max_rows ) {
+					$scan_truncated = true;
+				}
+			}
+		}
+
+		// 5. Post content (batched Classic HTML, Gutenberg blocks, WoodMart cms_block, wp_block).
+		if ( ! empty( $wpdb->posts ) && ! $budget_exceeded ) {
+			$sources_checked[]  = 'post_content_gutenberg_classic_blocks';
+			$content_batch_size = 100;
+			$content_max_rows   = 1500;
+			$content_offset     = 0;
+
+			while ( $content_offset < $content_max_rows ) {
+				if ( ( microtime( true ) - $started_at ) >= $time_budget_sec ) {
+					$budget_exceeded = true;
+					$scan_truncated  = true;
+					break;
+				}
+				$contents = $wpdb->get_col(
+					$wpdb->prepare(
+						"SELECT post_content FROM {$wpdb->posts} WHERE post_type NOT IN ('revision', 'attachment', 'nav_menu_item', 'oembed_cache', 'customize_changeset', 'wp_navigation') AND post_status NOT IN ('trash', 'auto-draft') AND post_content != '' LIMIT %d OFFSET %d",
+						$content_batch_size,
+						$content_offset
+					)
+				);
+				if ( ! is_array( $contents ) || empty( $contents ) ) {
+					break;
+				}
+				$row_count = count( $contents );
+				foreach ( $contents as $content ) {
+					if ( is_string( $content ) && '' !== $content ) {
+						$this->extract_references_from_text( $content, $ids, $paths, false );
+					}
+					unset( $content );
+				}
+				unset( $contents );
+				$content_offset += $row_count;
+				if ( $row_count < $content_batch_size ) {
+					break;
+				}
+				if ( $content_offset >= $content_max_rows ) {
+					$scan_truncated = true;
+				}
+			}
+		}
+
+		return [
+			'ids'             => $ids,
+			'paths'           => $paths,
+			'sources_checked' => $sources_checked,
+			'scan_truncated'  => $scan_truncated,
+			'budget_exceeded' => $budget_exceeded,
+		];
+	}
+
+	/**
+	 * Recursively extract image IDs and upload paths from options/theme_mods arrays or strings.
+	 *
+	 * @param mixed              $value
+	 * @param array<int, true>   $ids
+	 * @param array<string,true> $paths
+	 */
+	private function extract_references_from_mixed( $value, array &$ids, array &$paths, int $depth = 0, string $parent_key = '' ): void {
+		if ( $depth > 8 ) {
+			return;
+		}
+		if ( is_string( $value ) ) {
+			if ( '' !== $value ) {
+				$this->extract_references_from_text( $value, $ids, $paths, false );
+			}
+			return;
+		}
+		if ( is_int( $value ) ) {
+			if ( $value > 0 && preg_match( '/(?:logo|icon|image|img|avatar|banner|bg|thumb|photo|favicon|media)/i', $parent_key ) ) {
+				$ids[ $value ] = true;
+			}
+			return;
+		}
+		if ( ! is_array( $value ) ) {
+			return;
+		}
+
+		if ( isset( $value['id'] ) && ( is_int( $value['id'] ) || ( is_string( $value['id'] ) && ctype_digit( $value['id'] ) ) ) ) {
+			$has_media_hint = isset( $value['url'] ) || isset( $value['thumbnail'] ) || isset( $value['source'] )
+				|| preg_match( '/(?:logo|icon|image|img|avatar|banner|bg|thumb|photo|favicon|media)/i', $parent_key );
+			if ( $has_media_hint && (int) $value['id'] > 0 ) {
+				$ids[ (int) $value['id'] ] = true;
+			}
+		}
+
+		foreach ( $value as $k => $v ) {
+			$k_str = is_string( $k ) ? $k : $parent_key;
+			if ( is_string( $v ) && ctype_digit( $v ) && (int) $v > 0
+				&& preg_match( '/(?:logo|icon|image|img|avatar|banner|bg|thumb|photo|favicon|media)/i', $k_str )
+			) {
+				$ids[ (int) $v ] = true;
+			}
+			$this->extract_references_from_mixed( $v, $ids, $paths, $depth + 1, $k_str );
+		}
+	}
+
+	/**
+	 * Extract attachment IDs and /wp-content/uploads/ paths from HTML or Elementor JSON.
+	 *
+	 * @param array<int, true>   $ids
+	 * @param array<string,true> $paths
+	 */
+	private function extract_references_from_text( string $text, array &$ids, array &$paths, bool $is_elementor ): void {
+		$normalized = $is_elementor ? str_replace( '\\/', '/', $text ) : $text;
+
+		if ( preg_match_all( '/wp-image-(\d+)/i', $normalized, $m ) ) {
+			foreach ( $m[1] as $raw_id ) {
+				$int_id = (int) $raw_id;
+				if ( $int_id > 0 ) {
+					$ids[ $int_id ] = true;
+				}
+			}
+		}
+
+		if ( $is_elementor ) {
+			// Elementor image objects: {"url":"...","id":123} or {"id":123,"url":"..."} or Atomic V4 {"id":{"$$type":"number","value":123}}.
+			if ( preg_match_all( '/"(?:url|source)"\s*:\s*"[^"]*"\s*,\s*"id"\s*:\s*"?(\d+)"?|"id"\s*:\s*"?(\d+)"?\s*,\s*"(?:url|size|source)"/i', $normalized, $em ) ) {
+				foreach ( $em[1] as $raw_id ) {
+					if ( '' !== $raw_id && (int) $raw_id > 0 ) {
+						$ids[ (int) $raw_id ] = true;
+					}
+				}
+				foreach ( $em[2] as $raw_id ) {
+					if ( '' !== $raw_id && (int) $raw_id > 0 ) {
+						$ids[ (int) $raw_id ] = true;
+					}
+				}
+			}
+			if ( preg_match_all( '/"image"\s*:\s*\{[^{}]{0,250}"value"\s*:\s*(\d+)/i', $normalized, $am ) ) {
+				foreach ( $am[1] as $raw_id ) {
+					if ( (int) $raw_id > 0 ) {
+						$ids[ (int) $raw_id ] = true;
+					}
+				}
+			}
+		} else {
+			// Gutenberg image/cover/media-text blocks & gallery shortcodes.
+			if ( preg_match_all( '/<!--\s*wp:(?:image|cover|media-text|gallery)\s+\{[^}]{0,400}"(?:id|mediaId)"\s*:\s*(\d+)/i', $normalized, $gm ) ) {
+				foreach ( $gm[1] as $raw_id ) {
+					if ( (int) $raw_id > 0 ) {
+						$ids[ (int) $raw_id ] = true;
+					}
+				}
+			}
+			if ( preg_match_all( '/\[gallery[^\]]*ids=["\']([\d,\s]+)["\']/i', $normalized, $sm ) ) {
+				foreach ( $sm[1] as $csv ) {
+					foreach ( explode( ',', $csv ) as $raw_id ) {
+						$int_id = (int) trim( $raw_id );
+						if ( $int_id > 0 ) {
+							$ids[ $int_id ] = true;
+						}
+					}
+				}
+			}
+		}
+
+		// Extract /wp-content/uploads/... paths (supports Persian/URL-encoded filenames).
+		if ( preg_match_all( '~(?:wp-content/uploads/)([^\s"\'<>\\\\)\\}?#]+)~i', $normalized, $um ) ) {
+			foreach ( $um[1] as $rel ) {
+				$norm_path = $this->normalize_upload_path( $rel );
+				if ( '' !== $norm_path ) {
+					$paths[ $norm_path ] = true;
+				}
+			}
+		}
+	}
+
+	private function normalize_upload_path( string $raw ): string {
+		$raw = trim( $raw );
+		if ( '' === $raw ) {
+			return '';
+		}
+		$raw = str_replace( '\\', '/', $raw );
+		$pos = stripos( $raw, 'wp-content/uploads/' );
+		if ( false !== $pos ) {
+			$raw = substr( $raw, $pos + 19 );
+		}
+		$qpos = strpos( $raw, '?' );
+		if ( false !== $qpos ) {
+			$raw = substr( $raw, 0, $qpos );
+		}
+		$hpos = strpos( $raw, '#' );
+		if ( false !== $hpos ) {
+			$raw = substr( $raw, 0, $hpos );
+		}
+		$raw = ltrim( rawurldecode( $raw ), '/' );
+		return strtolower( $raw );
+	}
+
+	/**
+	 * Determine whether an attachment is referenced by ID, full path, thumbnail size, or -scaled counterpart.
+	 *
+	 * @param array<string, mixed> $meta
+	 * @param array<int, true>     $used_ids
+	 * @param array<string, true>  $used_paths
+	 */
+	private function is_attachment_referenced(
+		int $att_id,
+		array $meta,
+		string $attached_file,
+		string $att_url,
+		array $used_ids,
+		array $used_paths
+	): bool {
+		if ( isset( $used_ids[ $att_id ] ) ) {
+			return true;
+		}
+
+		$candidates = [];
+		foreach ( [ $attached_file, (string) ( $meta['file'] ?? '' ), $att_url ] as $raw_ref ) {
+			$norm = $this->normalize_upload_path( $raw_ref );
+			if ( '' !== $norm ) {
+				$candidates[ $norm ] = true;
+			}
+		}
+
+		$dir = '';
+		if ( ! empty( $candidates ) ) {
+			$first = (string) array_key_first( $candidates );
+			$d     = dirname( $first );
+			$dir   = ( '.' === $d || '/' === $d ) ? '' : ( $d . '/' );
+		}
+
+		if ( ! empty( $meta['original_image'] ) && is_string( $meta['original_image'] ) ) {
+			$orig_norm = $this->normalize_upload_path( $dir . ltrim( $meta['original_image'], '/' ) );
+			if ( '' !== $orig_norm ) {
+				$candidates[ $orig_norm ] = true;
+			}
+		}
+
+		if ( ! empty( $meta['sizes'] ) && is_array( $meta['sizes'] ) ) {
+			foreach ( $meta['sizes'] as $size_info ) {
+				if ( is_array( $size_info ) && ! empty( $size_info['file'] ) && is_string( $size_info['file'] ) ) {
+					$sz_norm = $this->normalize_upload_path( $dir . ltrim( $size_info['file'], '/' ) );
+					if ( '' !== $sz_norm ) {
+						$candidates[ $sz_norm ] = true;
+					}
+				}
+			}
+		}
+
+		// Also include unscaled counterpart if filename ends with -scaled.{ext}.
+		foreach ( array_keys( $candidates ) as $cand ) {
+			$unscaled = preg_replace( '/-scaled(\.[a-z0-9]+)$/i', '$1', $cand );
+			if ( is_string( $unscaled ) && '' !== $unscaled && $unscaled !== $cand ) {
+				$candidates[ $unscaled ] = true;
+			}
+		}
+
+		foreach ( array_keys( $candidates ) as $cand ) {
+			if ( isset( $used_paths[ $cand ] ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
 	 * @return array{ok: bool, state: string, html: string, waf_signature: string, error: string}
 	 */
 	private function resolve_html( string $url, ?string $prefetched_html ): array {

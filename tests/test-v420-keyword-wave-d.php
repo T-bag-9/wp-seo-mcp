@@ -82,6 +82,35 @@ function run_v420_keyword_wave_d_tests(): void {
 		'wizard_completed' => true,
 	] );
 
+	// Ensure CLI test runner has sodium polyfill if host PHP lacks libsodium/OpenSSL.
+	if ( ! function_exists( 'sodium_crypto_secretbox' ) && ! function_exists( 'openssl_encrypt' ) ) {
+		if ( ! defined( 'SODIUM_CRYPTO_SECRETBOX_NONCEBYTES' ) ) {
+			define( 'SODIUM_CRYPTO_SECRETBOX_NONCEBYTES', 24 );
+		}
+		eval( '
+			function sodium_crypto_secretbox( string $msg, string $nonce, string $key ): string {
+				$pad = "";
+				for ( $i = 0; strlen( $pad ) < strlen( $msg ); $i++ ) {
+					$pad .= hash( "sha256", $key . $nonce . $i, true );
+				}
+				$ct  = $msg ^ substr( $pad, 0, strlen( $msg ) );
+				$mac = hash_hmac( "sha256", $nonce . $ct, $key, true );
+				return $mac . $ct;
+			}
+			function sodium_crypto_secretbox_open( string $box, string $nonce, string $key ) {
+				if ( strlen( $box ) < 32 ) { return false; }
+				$mac = substr( $box, 0, 32 );
+				$ct  = substr( $box, 32 );
+				if ( ! hash_equals( $mac, hash_hmac( "sha256", $nonce . $ct, $key, true ) ) ) { return false; }
+				$pad = "";
+				for ( $i = 0; strlen( $pad ) < strlen( $ct ); $i++ ) {
+					$pad .= hash( "sha256", $key . $nonce . $i, true );
+				}
+				return $ct ^ substr( $pad, 0, strlen( $ct ) );
+			}
+		' );
+	}
+
 	$adapter = new Native_Adapter();
 	$logger  = new Audit_Logger( $adapter );
 	$page    = new Settings_Page( $logger, $adapter );
