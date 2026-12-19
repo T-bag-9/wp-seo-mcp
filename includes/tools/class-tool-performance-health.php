@@ -223,6 +223,21 @@ class Tool_Performance_Health {
 		);
 
 		if ( $record_snapshot ) {
+			$active_plugins = array_values( array_map( 'strval', (array) get_option( 'active_plugins', [] ) ) );
+			$stylesheet     = (string) get_option( 'stylesheet', '' );
+			$wp_version     = isset( $GLOBALS['wp_version'] ) ? (string) $GLOBALS['wp_version'] : '';
+			$env_fp         = [
+				'active_plugins' => $active_plugins,
+				'stylesheet'     => $stylesheet,
+				'wp_version'     => $wp_version,
+				'php_version'    => PHP_VERSION,
+			];
+			$result['active_plugins']          = $active_plugins;
+			$result['stylesheet']              = $stylesheet;
+			$result['wp_version']              = $wp_version;
+			$result['php_version']             = PHP_VERSION;
+			$result['environment_fingerprint'] = $env_fp;
+
 			$target_key = 'full_summary' === $action ? 'site_perf_summary' : 'perf_' . $action;
 			$snap_id    = $this->snapshots->save(
 				Snapshot_Store::TYPE_PERF_HEALTH,

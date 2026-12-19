@@ -84,32 +84,46 @@ class Perf_Cache_Bridge {
 
 		if ( empty( $post_ids ) ) {
 			return [
-				'flushed'        => false,
-				'mode'           => 'none',
-				'post_count'     => 0,
-				'purged_targets' => [],
+				'flushed'                 => false,
+				'mode'                    => 'none',
+				'post_count'              => 0,
+				'purged_targets'          => [],
+				'cloudflare_batched_urls' => 0,
 			];
 		}
 
 		if ( count( $post_ids ) > self::BULK_PURGE_THRESHOLD ) {
 			self::purge_all_caches();
 			return [
-				'flushed'        => true,
-				'mode'           => 'domain_purge',
-				'post_count'     => count( $post_ids ),
-				'purged_targets' => [ 'all' ],
+				'flushed'                 => true,
+				'mode'                    => 'domain_purge',
+				'post_count'              => count( $post_ids ),
+				'purged_targets'          => [ 'all' ],
+				'cloudflare_batched_urls' => 0,
 			];
 		}
 
+		$cf_urls = [];
 		foreach ( $post_ids as $pid ) {
-			self::purge_single_post( (int) $pid );
+			$pid = (int) $pid;
+			self::purge_single_post( $pid, false );
+			$permalink = function_exists( 'get_permalink' ) ? (string) get_permalink( $pid ) : '';
+			if ( '' !== $permalink ) {
+				$cf_urls[] = $permalink;
+			}
+		}
+
+		$cf_urls = array_values( array_unique( $cf_urls ) );
+		if ( ! empty( $cf_urls ) && class_exists( Cloudflare_BYOK_Client::class ) && Cloudflare_BYOK_Client::is_enabled() ) {
+			( new Cloudflare_BYOK_Client() )->purge_urls( $cf_urls );
 		}
 
 		return [
-			'flushed'        => true,
-			'mode'           => 'per_post',
-			'post_count'     => count( $post_ids ),
-			'purged_targets' => $post_ids,
+			'flushed'                 => true,
+			'mode'                    => 'per_post',
+			'post_count'              => count( $post_ids ),
+			'purged_targets'          => $post_ids,
+			'cloudflare_batched_urls' => count( $cf_urls ),
 		];
 	}
 
@@ -585,7 +599,7 @@ class Perf_Cache_Bridge {
 		return str_contains( $joined, 'cart' ) && str_contains( $joined, 'checkout' );
 	}
 
-	private static function purge_single_post( int $post_id ): void {
+	private static function purge_single_post( int $post_id, bool $include_cloudflare = true ): void {
 		if ( function_exists( 'do_action' ) ) {
 			do_action( 'litespeed_purge_post', $post_id );
 		}
@@ -606,7 +620,7 @@ class Perf_Cache_Bridge {
 			if ( class_exists( 'FlyingPress\\Purge', false ) && method_exists( 'FlyingPress\\Purge', 'purge_url' ) ) {
 				\FlyingPress\Purge::purge_url( $permalink );
 			}
-			if ( class_exists( Cloudflare_BYOK_Client::class ) && Cloudflare_BYOK_Client::is_enabled() ) {
+			if ( $include_cloudflare && class_exists( Cloudflare_BYOK_Client::class ) && Cloudflare_BYOK_Client::is_enabled() ) {
 				( new Cloudflare_BYOK_Client() )->purge_urls( [ $permalink ] );
 			}
 		}

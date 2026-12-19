@@ -1,6 +1,6 @@
 # WP SEO MCP - Admin Settings & Preview Renderer
 
-> Auto-generated on 2026-12-18 19:28:28 UTC (2 files).
+> Auto-generated on 2026-12-18 20:16:03 UTC (2 files).
 
 ## `admin/class-settings-page.php` [SKELETON]
 
@@ -47,6 +47,11 @@ class Settings_Page {
     public function handle_delete_serper(): void;
     public function handle_save_dataforseo(): void;
     public function handle_delete_dataforseo(): void;
+    public function handle_toggle_perf_kill_switch(): void;
+    public function handle_save_psi_key(): void;
+    public function handle_delete_psi_key(): void;
+    public function handle_save_cloudflare(): void;
+    public function handle_delete_cloudflare(): void;
     public function handle_export_keywords(): void;
 }
 ```
@@ -63,7 +68,7 @@ class Admin_Preview_Renderer {
     /** رندر کارت پیش‌نمایش SERP گوگل با شمارنده کاراکتر عنوان و توضیحات. */
     public static function render_serp_preview(string $title, string $description, string $url = '', ?string $dir = null): string;
     /** رندر پیش‌نمایش Diff قبل و بعد (امن در برابر XSS؛ پشتیبانی از رشته و آرایه/JSON). */
-    public static function render_diff($before, $after): string;
+    public static function render_diff($before, $after, string $field_key = ''): string;
     /** رندر جدول Diff چندردیفه برای تغییرات گروهی ویجت‌های المنتور (elementor:widget_batch). */
     public static function render_widget_batch_diff($before, $after): string;
     /** رندر جدول Diff چندردیفه برای تغییرات گروهی Classic HTML (classic_html:batch). */

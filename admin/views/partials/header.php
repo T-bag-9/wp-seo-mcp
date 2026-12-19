@@ -38,6 +38,25 @@ $cur_mode_human = $mode_labels_human[ $cur_exec_mode ] ?? $cur_exec_mode;
 	</div>
 </div>
 
+<?php
+$wsmcp_safe_mode = class_exists( \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::class )
+	&& \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::is_safe_mode_active();
+if ( $wsmcp_safe_mode ) :
+	$wsmcp_const_safe = defined( 'WP_SEO_MCP_SAFE_MODE' ) && WP_SEO_MCP_SAFE_MODE;
+?>
+	<div class="notice notice-warning" style="padding: 10px 14px;">
+		<p style="margin: 0;">
+			<strong>حالت امن عملکرد (Performance Safe Mode) فعال است:</strong>
+			تمامی هوک‌ها و بهینه‌سازی‌های زمان اجرای ماژول عملکرد موقتاً متوقف شده‌اند.
+			<?php if ( $wsmcp_const_safe ) : ?>
+				(فعال‌شده از طریق ثابت <code>WP_SEO_MCP_SAFE_MODE</code> در <code>wp-config.php</code>)
+			<?php else : ?>
+				(فعال‌شده از طریق کلید اضطراری Kill-Switch — قابل تغییر در تب تنظیمات)
+			<?php endif; ?>
+		</p>
+	</div>
+<?php endif; ?>
+
 <?php if ( '' !== $notice_err ) : ?>
 	<div class="notice notice-error is-dismissible">
 		<p><?php echo esc_html( $notice_err ); ?></p>

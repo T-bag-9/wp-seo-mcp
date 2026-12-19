@@ -1616,14 +1616,39 @@ class Bulk_Job_Runner {
 					)
 				);
 			} else {
-				$deleted = (int) $wpdb->query(
+				$timeout_names = $wpdb->get_col(
 					$wpdb->prepare(
-						"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) > 0 AND CAST(option_value AS UNSIGNED) < %d LIMIT %d",
+						"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) > 0 AND CAST(option_value AS UNSIGNED) < %d LIMIT %d",
 						$like,
 						$now,
 						$batch_limit
 					)
 				);
+				$names_to_delete = [];
+				if ( is_array( $timeout_names ) ) {
+					foreach ( $timeout_names as $t_name ) {
+						$t_name = (string) $t_name;
+						if ( '' === $t_name ) {
+							continue;
+						}
+						$names_to_delete[ $t_name ] = true;
+						if ( str_starts_with( $t_name, '_transient_timeout_' ) ) {
+							$names_to_delete[ '_transient_' . substr( $t_name, 19 ) ] = true;
+						} elseif ( str_starts_with( $t_name, '_site_transient_timeout_' ) ) {
+							$names_to_delete[ '_site_transient_' . substr( $t_name, 24 ) ] = true;
+						}
+					}
+				}
+				if ( ! empty( $names_to_delete ) ) {
+					$delete_list  = array_keys( $names_to_delete );
+					$placeholders = implode( ', ', array_fill( 0, count( $delete_list ), '%s' ) );
+					$deleted      = (int) $wpdb->query(
+						$wpdb->prepare(
+							"DELETE FROM {$wpdb->options} WHERE option_name IN ({$placeholders})",
+							...$delete_list
+						)
+					);
+				}
 			}
 		} elseif ( 'wc_expired_sessions' === $target ) {
 			$sess_table = $wpdb->prefix . 'woocommerce_sessions';
@@ -1643,9 +1668,23 @@ class Bulk_Job_Runner {
 			if ( $dry_run ) {
 				$matched = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = 'revision'" );
 			} else {
-				$deleted = (int) $wpdb->query(
-					$wpdb->prepare( "DELETE FROM {$wpdb->posts} WHERE post_type = 'revision' LIMIT %d", $batch_limit )
+				$rev_ids = $wpdb->get_col(
+					$wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE post_type = 'revision' LIMIT %d", $batch_limit )
 				);
+				$rev_ids = array_values( array_filter( array_map( 'intval', is_array( $rev_ids ) ? $rev_ids : [] ), static fn( int $id ): bool => $id > 0 ) );
+				if ( ! empty( $rev_ids ) ) {
+					if ( function_exists( 'wp_delete_post_revision' ) ) {
+						foreach ( $rev_ids as $rev_id ) {
+							if ( wp_delete_post_revision( $rev_id ) ) {
+								$deleted++;
+							}
+						}
+					} else {
+						$ids_csv = implode( ',', $rev_ids );
+						$wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE post_id IN ({$ids_csv})" );
+						$deleted = (int) $wpdb->query( "DELETE FROM {$wpdb->posts} WHERE ID IN ({$ids_csv})" );
+					}
+				}
 			}
 		} elseif ( 'orphaned_postmeta' === $target ) {
 			if ( $dry_run ) {
@@ -1653,12 +1692,17 @@ class Bulk_Job_Runner {
 					"SELECT COUNT(*) FROM {$wpdb->postmeta} pm LEFT JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.ID IS NULL"
 				);
 			} else {
-				$deleted = (int) $wpdb->query(
+				$meta_ids = $wpdb->get_col(
 					$wpdb->prepare(
-						"DELETE pm FROM {$wpdb->postmeta} pm LEFT JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.ID IS NULL LIMIT %d",
+						"SELECT pm.meta_id FROM {$wpdb->postmeta} pm LEFT JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.ID IS NULL LIMIT %d",
 						$batch_limit
 					)
 				);
+				$meta_ids = array_values( array_filter( array_map( 'intval', is_array( $meta_ids ) ? $meta_ids : [] ), static fn( int $id ): bool => $id > 0 ) );
+				if ( ! empty( $meta_ids ) ) {
+					$ids_csv = implode( ',', $meta_ids );
+					$deleted = (int) $wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE meta_id IN ({$ids_csv})" );
+				}
 			}
 		}
 

@@ -92,6 +92,11 @@ class Settings_Page {
 		add_action( 'admin_post_wp_seo_mcp_save_dataforseo', [ $this, 'handle_save_dataforseo' ] );
 		add_action( 'admin_post_wp_seo_mcp_delete_dataforseo', [ $this, 'handle_delete_dataforseo' ] );
 		add_action( 'admin_post_wp_seo_mcp_export_keywords', [ $this, 'handle_export_keywords' ] );
+		add_action( 'admin_post_wp_seo_mcp_toggle_perf_kill_switch', [ $this, 'handle_toggle_perf_kill_switch' ] );
+		add_action( 'admin_post_wp_seo_mcp_save_psi_key', [ $this, 'handle_save_psi_key' ] );
+		add_action( 'admin_post_wp_seo_mcp_delete_psi_key', [ $this, 'handle_delete_psi_key' ] );
+		add_action( 'admin_post_wp_seo_mcp_save_cloudflare', [ $this, 'handle_save_cloudflare' ] );
+		add_action( 'admin_post_wp_seo_mcp_delete_cloudflare', [ $this, 'handle_delete_cloudflare' ] );
 	}
 
 	public function add_menu_page(): void {
@@ -562,22 +567,28 @@ class Settings_Page {
 		}
 
 		if ( $is_simple_submit ) {
-			$allow_private_posts         = ! empty( $current['allow_private_posts'] );
-			$protect_page_builders       = array_key_exists( 'protect_page_builders', $current ) ? ! empty( $current['protect_page_builders'] ) : true;
-			$trust_proxy_headers         = ! empty( $current['trust_proxy_headers'] );
-			$enable_ai_markdown_delivery = ! empty( $current['enable_ai_markdown_delivery'] );
-			$enable_ai_bot_telemetry     = ! empty( $current['enable_ai_bot_telemetry'] );
-			$indexnow_enabled            = ! empty( $current['enable_indexnow'] );
-			$indexnow_key                = (string) ( $current['indexnow_key'] ?? '' );
-			$allowed_custom_meta_keys    = \WP_SEO_MCP\Tools\Tool_Site_Meta_Text::sanitize_meta_key_allowlist( $current['allowed_custom_meta_keys'] ?? [] );
+			$allow_private_posts                 = ! empty( $current['allow_private_posts'] );
+			$protect_page_builders               = array_key_exists( 'protect_page_builders', $current ) ? ! empty( $current['protect_page_builders'] ) : true;
+			$trust_proxy_headers                 = ! empty( $current['trust_proxy_headers'] );
+			$enable_ai_markdown_delivery         = ! empty( $current['enable_ai_markdown_delivery'] );
+			$enable_ai_bot_telemetry             = ! empty( $current['enable_ai_bot_telemetry'] );
+			$enable_performance_module           = ! empty( $current['enable_performance_module'] );
+			$enable_zero_result_search_telemetry = ! empty( $current['enable_zero_result_search_telemetry'] );
+			$enable_scheduled_dual_watchdog      = ! empty( $current['enable_scheduled_dual_watchdog'] );
+			$indexnow_enabled                    = ! empty( $current['enable_indexnow'] );
+			$indexnow_key                        = (string) ( $current['indexnow_key'] ?? '' );
+			$allowed_custom_meta_keys            = \WP_SEO_MCP\Tools\Tool_Site_Meta_Text::sanitize_meta_key_allowlist( $current['allowed_custom_meta_keys'] ?? [] );
 		} else {
-			$allow_private_posts         = ! empty( $_POST['allow_private_posts'] );
-			$protect_page_builders       = ! empty( $_POST['protect_page_builders'] );
-			$trust_proxy_headers         = ! empty( $_POST['trust_proxy_headers'] );
-			$enable_ai_markdown_delivery = ! empty( $_POST['enable_ai_markdown_delivery'] );
-			$enable_ai_bot_telemetry     = ! empty( $_POST['enable_ai_bot_telemetry'] );
-			$indexnow_enabled            = ! empty( $_POST['enable_indexnow'] );
-			$indexnow_key                = \WP_SEO_MCP\Integrations\IndexNow_Client::sanitize_key_value(
+			$allow_private_posts                 = ! empty( $_POST['allow_private_posts'] );
+			$protect_page_builders               = ! empty( $_POST['protect_page_builders'] );
+			$trust_proxy_headers                 = ! empty( $_POST['trust_proxy_headers'] );
+			$enable_ai_markdown_delivery         = ! empty( $_POST['enable_ai_markdown_delivery'] );
+			$enable_ai_bot_telemetry             = ! empty( $_POST['enable_ai_bot_telemetry'] );
+			$enable_performance_module           = ! empty( $_POST['enable_performance_module'] );
+			$enable_zero_result_search_telemetry = ! empty( $_POST['enable_zero_result_search_telemetry'] );
+			$enable_scheduled_dual_watchdog      = ! empty( $_POST['enable_scheduled_dual_watchdog'] );
+			$indexnow_enabled                    = ! empty( $_POST['enable_indexnow'] );
+			$indexnow_key                        = \WP_SEO_MCP\Integrations\IndexNow_Client::sanitize_key_value(
 				isset( $_POST['indexnow_key'] ) ? (string) wp_unslash( $_POST['indexnow_key'] ) : (string) ( $current['indexnow_key'] ?? '' )
 			);
 			if ( $indexnow_enabled && '' === $indexnow_key ) {
@@ -588,32 +599,43 @@ class Settings_Page {
 			);
 		}
 
-		$updated = [
-			'enabled'                     => ! empty( $_POST['enabled'] ),
-			'token_hash'                  => (string) ( $current['token_hash'] ?? '' ),
-			'api_tokens'                  => isset( $current['api_tokens'] ) && is_array( $current['api_tokens'] ) ? $current['api_tokens'] : [],
-			'bound_user_id'               => $bound_user_id,
-			'execution_mode'              => $mode,
-			'allowed_post_types'          => $allowed_types,
-			'allow_private_posts'         => $allow_private_posts,
-			'protect_page_builders'       => $protect_page_builders,
-			'trust_proxy_headers'         => $trust_proxy_headers,
-			'rate_limit_per_min'          => $rate_limit,
-			'log_retention_days'          => $retention_days,
-			'allowed_cors_origins'        => $allowed_cors,
-			'tool_profile'                => $tool_profile,
-			'allowed_tools'               => $allowed_tools,
-			'disabled_tools'              => $disabled_tools,
-			'enable_ai_markdown_delivery' => $enable_ai_markdown_delivery,
-			'enable_ai_bot_telemetry'     => $enable_ai_bot_telemetry,
-			'enable_indexnow'             => $indexnow_enabled,
-			'indexnow_key'                => $indexnow_key,
-			'ui_mode'                     => isset( $current['ui_mode'] ) && 'developer' === $current['ui_mode'] ? 'developer' : 'simple',
-			'wizard_completed'            => ! empty( $current['wizard_completed'] ),
-			'allowed_custom_meta_keys'    => $allowed_custom_meta_keys,
-		];
+		$updated = array_merge(
+			$current,
+			[
+				'enabled'                             => ! empty( $_POST['enabled'] ),
+				'token_hash'                          => (string) ( $current['token_hash'] ?? '' ),
+				'api_tokens'                          => isset( $current['api_tokens'] ) && is_array( $current['api_tokens'] ) ? $current['api_tokens'] : [],
+				'bound_user_id'                       => $bound_user_id,
+				'execution_mode'                      => $mode,
+				'allowed_post_types'                  => $allowed_types,
+				'allow_private_posts'                 => $allow_private_posts,
+				'protect_page_builders'               => $protect_page_builders,
+				'trust_proxy_headers'                 => $trust_proxy_headers,
+				'rate_limit_per_min'                  => $rate_limit,
+				'log_retention_days'                  => $retention_days,
+				'allowed_cors_origins'                => $allowed_cors,
+				'tool_profile'                        => $tool_profile,
+				'allowed_tools'                       => $allowed_tools,
+				'disabled_tools'                      => $disabled_tools,
+				'enable_ai_markdown_delivery'         => $enable_ai_markdown_delivery,
+				'enable_ai_bot_telemetry'             => $enable_ai_bot_telemetry,
+				'enable_performance_module'           => $enable_performance_module,
+				'enable_zero_result_search_telemetry' => $enable_zero_result_search_telemetry,
+				'enable_scheduled_dual_watchdog'      => $enable_scheduled_dual_watchdog,
+				'enable_indexnow'                     => $indexnow_enabled,
+				'indexnow_key'                        => $indexnow_key,
+				'ui_mode'                             => isset( $current['ui_mode'] ) && 'developer' === $current['ui_mode'] ? 'developer' : 'simple',
+				'wizard_completed'                    => ! empty( $current['wizard_completed'] ),
+				'allowed_custom_meta_keys'            => $allowed_custom_meta_keys,
+			]
+		);
 
 		update_option( WP_SEO_MCP_OPTION_KEY, $updated, false );
+
+		$prev_watchdog = ! empty( $current['enable_scheduled_dual_watchdog'] );
+		if ( $prev_watchdog !== $enable_scheduled_dual_watchdog && function_exists( 'WP_SEO_MCP\\schedule_watchdog_cron' ) ) {
+			\WP_SEO_MCP\schedule_watchdog_cron( $enable_scheduled_dual_watchdog );
+		}
 
 		$this->redirect_back( 'settings', 'settings_saved' );
 	}
@@ -1362,6 +1384,78 @@ class Settings_Page {
 		check_admin_referer( 'wp_seo_mcp_delete_dataforseo' );
 		( new DataForSEO_Provider() )->delete_credentials();
 		$this->redirect_back( 'keywords', 'dataforseo_deleted' );
+	}
+
+	public function handle_toggle_perf_kill_switch(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'دسترسی غیرمجاز.' );
+		}
+		check_admin_referer( 'wp_seo_mcp_toggle_perf_kill_switch' );
+		$this->ensure_runtime();
+
+		$mode = isset( $_POST['kill_switch_action'] ) ? sanitize_key( (string) wp_unslash( $_POST['kill_switch_action'] ) ) : 'activate';
+		if ( 'deactivate' === $mode ) {
+			\WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::deactivate_kill_switch();
+			$this->redirect_back( 'settings', 'perf_kill_switch_off' );
+			return;
+		}
+		\WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::activate_kill_switch();
+		$this->redirect_back( 'settings', 'perf_kill_switch_on' );
+	}
+
+	public function handle_save_psi_key(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'دسترسی غیرمجاز.' );
+		}
+		check_admin_referer( 'wp_seo_mcp_save_psi_key' );
+		$this->ensure_runtime();
+
+		$api_key = isset( $_POST['psi_api_key'] ) ? trim( (string) wp_unslash( $_POST['psi_api_key'] ) ) : '';
+		$res     = \WP_SEO_MCP\Tools\Tool_CWV::save_api_key( $api_key );
+		if ( is_wp_error( $res ) ) {
+			$this->redirect_back( 'settings', '', $res->get_error_message() );
+			return;
+		}
+		$this->redirect_back( 'settings', 'psi_key_saved' );
+	}
+
+	public function handle_delete_psi_key(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'دسترسی غیرمجاز.' );
+		}
+		check_admin_referer( 'wp_seo_mcp_delete_psi_key' );
+		$this->ensure_runtime();
+
+		\WP_SEO_MCP\Tools\Tool_CWV::delete_api_key();
+		$this->redirect_back( 'settings', 'psi_key_deleted' );
+	}
+
+	public function handle_save_cloudflare(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'دسترسی غیرمجاز.' );
+		}
+		check_admin_referer( 'wp_seo_mcp_save_cloudflare' );
+		$this->ensure_runtime();
+
+		$token   = isset( $_POST['cf_api_token'] ) ? trim( (string) wp_unslash( $_POST['cf_api_token'] ) ) : '';
+		$zone_id = isset( $_POST['cf_zone_id'] ) ? trim( (string) wp_unslash( $_POST['cf_zone_id'] ) ) : '';
+		$res     = \WP_SEO_MCP\Performance\Cloudflare_BYOK_Client::save_credentials( $token, $zone_id, true );
+		if ( is_wp_error( $res ) ) {
+			$this->redirect_back( 'settings', '', $res->get_error_message() );
+			return;
+		}
+		$this->redirect_back( 'settings', 'cloudflare_saved' );
+	}
+
+	public function handle_delete_cloudflare(): void {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'دسترسی غیرمجاز.' );
+		}
+		check_admin_referer( 'wp_seo_mcp_delete_cloudflare' );
+		$this->ensure_runtime();
+
+		\WP_SEO_MCP\Performance\Cloudflare_BYOK_Client::delete_credentials();
+		$this->redirect_back( 'settings', 'cloudflare_deleted' );
 	}
 
 	public function handle_export_keywords(): void {

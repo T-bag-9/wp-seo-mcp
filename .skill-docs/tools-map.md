@@ -1,6 +1,6 @@
 # WP SEO MCP - MCP Tools Skeletons (23 Tools)
 
-> Auto-generated on 2026-12-18 19:28:28 UTC (34 files).
+> Auto-generated on 2026-12-18 20:16:03 UTC (34 files).
 
 ## `includes/tools/class-tool-assets-lcp.php` [SKELETON]
 

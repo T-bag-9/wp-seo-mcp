@@ -41,6 +41,10 @@ $quick_prompts = [
 		'title' => 'بررسی دیده‌شدن در جست‌وجوی AI',
 		'text'  => 'وضعیت خزنده‌های هوش مصنوعی، یکپارچگی برند (NAP) و آمادگی استناد صفحات مهم سایت را بررسی کن.',
 	],
+	'perf'    => [
+		'title' => 'ممیزی سرعت، کش و Core Web Vitals',
+		'text'  => 'سلامت سرور/PHP، دیتابیس autoload، کش و CWV صفحه اصلی را بررسی کن و ۳ بهبود امن پیشنهاد بده.',
+	],
 ];
 ?>
 <div class="wsmcp-grid-4">
@@ -86,6 +90,63 @@ $quick_prompts = [
 			<?php if ( $gsc_configured ) : ?>
 				| کلیک ۲۸ روزه: <?php echo esc_html( (string) ( $snap_gsc['clicks_period'] ?? 0 ) ); ?>
 			<?php endif; ?>
+		</div>
+	</div>
+</div>
+
+<?php
+$wsmcp_perf_enabled = ! empty( $settings['enable_performance_module'] );
+$wsmcp_perf_safe    = class_exists( \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::class )
+	&& \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::is_safe_mode_active();
+$wsmcp_perf_snap    = null;
+$wsmcp_cwv_snap     = null;
+if ( class_exists( \WP_SEO_MCP\Integrations\Snapshot_Store::class ) ) {
+	$wsmcp_snap_store = new \WP_SEO_MCP\Integrations\Snapshot_Store();
+	$wsmcp_perf_snap  = $wsmcp_snap_store->get_latest( \WP_SEO_MCP\Integrations\Snapshot_Store::TYPE_PERF_HEALTH, 'site_perf_summary' );
+	$wsmcp_home_key   = md5( \WP_SEO_MCP\Helpers\Path_Normalizer::normalize_url( home_url( '/' ) ) . '|mobile' );
+	$wsmcp_cwv_snap   = $wsmcp_snap_store->get_latest( \WP_SEO_MCP\Integrations\Snapshot_Store::TYPE_CWV_MOBILE, $wsmcp_home_key );
+}
+$wsmcp_perf_payload = is_array( $wsmcp_perf_snap['payload'] ?? null ) ? $wsmcp_perf_snap['payload'] : [];
+$wsmcp_cwv_payload  = is_array( $wsmcp_cwv_snap['payload'] ?? null ) ? $wsmcp_cwv_snap['payload'] : [];
+$wsmcp_autoload_kb  = $wsmcp_perf_payload['database_bloat']['autoload']['total_kb'] ?? null;
+$wsmcp_autoload_st  = (string) ( $wsmcp_perf_payload['database_bloat']['autoload']['status'] ?? '' );
+$wsmcp_ttfb_ms      = $wsmcp_perf_payload['ttfb_probe']['ttfb_ms'] ?? null;
+$wsmcp_lcp_ms       = $wsmcp_cwv_payload['lab_metrics']['lcp_ms'] ?? $wsmcp_cwv_payload['field_metrics']['lcp_ms'] ?? null;
+?>
+<div class="card" style="margin-top: 16px;">
+	<h2>خلاصه عملکرد و پایش (Performance &amp; Watchdog Snapshot)</h2>
+	<div class="wsmcp-grid-4" style="margin-top: 8px;">
+		<div class="wsmcp-kpi-card">
+			<div class="wsmcp-kpi-label">وضعیت ماژول عملکرد</div>
+			<div class="wsmcp-kpi-value" style="font-size: 16px;">
+				<?php echo $wsmcp_perf_safe ? 'Safe Mode' : ( $wsmcp_perf_enabled ? 'فعال (Opt-In)' : 'غیرفعال' ); ?>
+			</div>
+			<div class="wsmcp-kpi-sub">
+				<?php echo ! empty( $settings['enable_scheduled_dual_watchdog'] ) ? 'پایش روزانه: فعال' : 'پایش روزانه: خاموش'; ?>
+			</div>
+		</div>
+		<div class="wsmcp-kpi-card">
+			<div class="wsmcp-kpi-label">Autoload دیتابیس</div>
+			<div class="wsmcp-kpi-value" style="font-size: 16px;">
+				<?php echo null !== $wsmcp_autoload_kb ? esc_html( (string) $wsmcp_autoload_kb . ' KB' ) : '—'; ?>
+			</div>
+			<div class="wsmcp-kpi-sub">
+				<?php echo '' !== $wsmcp_autoload_st ? esc_html( strtoupper( $wsmcp_autoload_st ) ) : 'هنوز اسنپ‌شاتی ثبت نشده'; ?>
+			</div>
+		</div>
+		<div class="wsmcp-kpi-card">
+			<div class="wsmcp-kpi-label">آخرین TTFB</div>
+			<div class="wsmcp-kpi-value" style="font-size: 16px;">
+				<?php echo null !== $wsmcp_ttfb_ms ? esc_html( (string) $wsmcp_ttfb_ms . ' ms' ) : '—'; ?>
+			</div>
+			<div class="wsmcp-kpi-sub">مبتنی بر آخرین اسنپ‌شات محلی</div>
+		</div>
+		<div class="wsmcp-kpi-card">
+			<div class="wsmcp-kpi-label">آخرین LCP موبایل</div>
+			<div class="wsmcp-kpi-value" style="font-size: 16px;">
+				<?php echo null !== $wsmcp_lcp_ms ? esc_html( (string) $wsmcp_lcp_ms . ' ms' ) : '—'; ?>
+			</div>
+			<div class="wsmcp-kpi-sub">بدون درخواست HTTP زنده در پیشخوان</div>
 		</div>
 	</div>
 </div>

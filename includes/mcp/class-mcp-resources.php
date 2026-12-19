@@ -101,7 +101,21 @@ class MCP_Resources {
 
 		if ( 'wp-seo://seo/config' === $uri ) {
 			$settings = get_settings();
-			$data     = [
+			$byok     = null !== $this->byok_manager
+				? $this->byok_manager->get_all_statuses()
+				: [ 'dataforseo' => ( new DataForSEO_Provider() )->get_status() ];
+			if ( class_exists( \WP_SEO_MCP\Tools\Tool_CWV::class ) ) {
+				$byok['psi_crux'] = \WP_SEO_MCP\Tools\Tool_CWV::get_api_key_status();
+			}
+			if ( class_exists( \WP_SEO_MCP\Performance\Cloudflare_BYOK_Client::class ) ) {
+				$byok['cloudflare'] = \WP_SEO_MCP\Performance\Cloudflare_BYOK_Client::get_status();
+			}
+			$perf_tweaks = class_exists( \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::class )
+				? \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::get_tweaks()
+				: [];
+			$safe_mode   = class_exists( \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::class )
+				&& \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::is_safe_mode_active();
+			$data        = [
 				'execution_mode'        => $this->guard->get_execution_mode(),
 				'allowed_post_types'    => $this->guard->get_allowed_post_types(),
 				'allow_private_posts'   => ! empty( $settings['allow_private_posts'] ),
@@ -111,9 +125,14 @@ class MCP_Resources {
 				'disabled_tools'        => isset( $settings['disabled_tools'] ) && is_array( $settings['disabled_tools'] ) ? array_values( $settings['disabled_tools'] ) : [],
 				'adapter_capabilities'  => $this->adapter->get_capabilities(),
 				'policy_rules'          => $this->guard->get_policy_engine()->get_summary(),
-				'byok_status'           => null !== $this->byok_manager
-					? $this->byok_manager->get_all_statuses()
-					: [ 'dataforseo' => ( new DataForSEO_Provider() )->get_status() ],
+				'byok_status'           => $byok,
+				'performance_module'    => [
+					'enabled'                      => ! empty( $settings['enable_performance_module'] ),
+					'safe_mode_active'             => $safe_mode,
+					'kill_switch'                  => ! empty( $perf_tweaks['kill_switch'] ),
+					'zero_result_search_telemetry' => ! empty( $settings['enable_zero_result_search_telemetry'] ),
+					'scheduled_dual_watchdog'      => ! empty( $settings['enable_scheduled_dual_watchdog'] ),
+				],
 			];
 			return $this->json_resource_payload( $uri, $data );
 		}
@@ -193,6 +212,14 @@ class MCP_Resources {
 						'required_scopes'     => [ 'read_only', 'content_write' ],
 						'estimated_calls'     => '3-4',
 						'entry_tool'          => 'analyze_internal_links',
+					],
+					[
+						'name'                => 'performance_optimization_workflow',
+						'category'            => 'performance_intelligence',
+						'recommended_profile' => 'performance',
+						'required_scopes'     => [ 'read_only', 'technical_admin' ],
+						'estimated_calls'     => '4-6',
+						'entry_tool'          => 'audit_performance_health',
 					],
 					[
 						'name'                => 'post_migration_audit',
@@ -364,6 +391,22 @@ class MCP_Resources {
 					],
 				],
 			],
+			[
+				'name'        => 'performance_optimization_workflow',
+				'description' => 'End-to-end Performance Intelligence Playbook: audit server/DB/cache health, inspect LCP/CLS/assets & Elementor/WoodMart weight, preview/apply safe reversible runtime tweaks, and verify via dual_watchdog.',
+				'arguments'   => [
+					[
+						'name'        => 'post_id',
+						'description' => 'Optional target WordPress post/page ID (omit for site-wide audit).',
+						'required'    => false,
+					],
+					[
+						'name'        => 'url',
+						'description' => 'Optional same-site URL to probe (defaults to home URL).',
+						'required'    => false,
+					],
+				],
+			],
 		];
 	}
 
@@ -520,6 +563,20 @@ class MCP_Resources {
 				$post_id
 			);
 			return $this->single_user_prompt( 'Editorial polish workflow: readability audit -> surface inspection -> atomic bundle lint & staging.', $text );
+		}
+
+		if ( 'performance_optimization_workflow' === $name ) {
+			$post_id = absint( $arguments['post_id'] ?? 0 );
+			$url     = isset( $arguments['url'] ) && is_string( $arguments['url'] ) ? trim( $arguments['url'] ) : '';
+			$target  = $post_id > 0 ? sprintf( 'post_id=%d', $post_id ) : ( '' !== $url ? sprintf( 'url="%s"', $url ) : 'site home page' );
+			$text    = sprintf(
+				"Execute the Performance Optimization Playbook for %s:\n1. [Baseline] Call audit_performance_health(action=\"full_summary\", record_snapshot=true) to inspect PHP/OPcache, autoloaded wp_options bloat, cron/Action Scheduler queues, cache stack, and TTFB.\n2. [LCP/CLS/Assets] Call audit_assets_and_lcp(action=\"full_page_audit\"%s%s) to inspect hero LCP image loading, missing dimensions, plugin-attributed assets, and Persian font loading.\n3. [Builder Weight] Call audit_elementor_page_weight(action=\"builder_perf_deep\"%s) and (action=\"woodmart_audit\") to flag heavy widgets, legacy sections, _elementor_css bloat, and theme/cache conflicts.\n4. [Preview & Apply] Call manage_performance_optimizations(action=\"preview_tweaks\", tweaks=...) to verify preflight conflicts before applying safe reversible tweaks with apply_tweaks.\n5. [Verify] Call audit_performance_health(action=\"dual_watchdog\") to verify no regressions occurred.",
+				$target,
+				$post_id > 0 ? ', post_id=' . $post_id : '',
+				'' !== $url ? ', url="' . $url . '"' : '',
+				$post_id > 0 ? ', post_id=' . $post_id : ''
+			);
+			return $this->single_user_prompt( 'Performance optimization workflow: baseline -> LCP/assets -> builder audit -> preview/apply tweaks -> dual watchdog.', $text );
 		}
 
 		return new WP_Error( 'mcp_prompt_not_found', sprintf( 'Unknown prompt: %s', $name ) );

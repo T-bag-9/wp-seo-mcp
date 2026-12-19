@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP SEO MCP
  * Description: Standalone Model Context Protocol (MCP) server for AI-assisted WordPress SEO auditing and safe metadata management.
- * Version:     5.4.0
+ * Version:     5.5.0
  * Author:      Custom Developer
  * Requires at least: 6.0
  * Requires PHP: 8.1
@@ -18,13 +18,14 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'WP_SEO_MCP_VERSION', '5.4.0' );
+define( 'WP_SEO_MCP_VERSION', '5.5.0' );
 define( 'WP_SEO_MCP_MIN_PHP', '8.1.0' );
 define( 'WP_SEO_MCP_DB_VERSION', '2.4.0' );
 define( 'WP_SEO_MCP_FILE', __FILE__ );
 define( 'WP_SEO_MCP_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WP_SEO_MCP_OPTION_KEY', 'wp_seo_mcp_settings' );
 define( 'WP_SEO_MCP_RETENTION_CRON_HOOK', 'wp_seo_mcp_daily_retention' );
+define( 'WP_SEO_MCP_WATCHDOG_CRON_HOOK', 'wp_seo_mcp_daily_watchdog' );
 define( 'WP_SEO_MCP_MULTISITE_POLICY', 'per_site_only' );
 
 /**
@@ -53,6 +54,7 @@ function get_default_settings(): array {
 		'indexnow_key'                => '',
 		'enable_performance_module'           => false,
 		'enable_zero_result_search_telemetry' => false,
+		'enable_scheduled_dual_watchdog'      => false,
 		'ui_mode'                     => 'simple', // simple | developer
 		'wizard_completed'            => false,
 		'allowed_custom_meta_keys'    => [],
@@ -385,12 +387,85 @@ function schedule_retention_cron(): void {
 }
 
 /**
+ * زمان‌بندی یا لغو کرون روزانه پایش دوگانه (Watchdog).
+ */
+function schedule_watchdog_cron( ?bool $enabled = null ): void {
+	if ( ! function_exists( 'wp_next_scheduled' ) || ! function_exists( 'wp_schedule_event' ) ) {
+		return;
+	}
+	if ( null === $enabled ) {
+		$settings = get_settings();
+		$enabled  = ! empty( $settings['enable_scheduled_dual_watchdog'] );
+	}
+	if ( $enabled ) {
+		if ( ! wp_next_scheduled( WP_SEO_MCP_WATCHDOG_CRON_HOOK ) ) {
+			wp_schedule_event( time() + 7200, 'daily', WP_SEO_MCP_WATCHDOG_CRON_HOOK );
+		}
+	} elseif ( function_exists( 'wp_clear_scheduled_hook' ) ) {
+		wp_clear_scheduled_hook( WP_SEO_MCP_WATCHDOG_CRON_HOOK );
+	}
+}
+
+/**
+ * اجرای روزانه پایش دوگانه (SEO + Performance) تحت Atomic_Lock و بدون بارگذاری غیرضروری در فرانت‌اند.
+ *
+ * @return array<string, mixed>
+ */
+function run_scheduled_dual_watchdog(): array {
+	$settings = get_settings();
+	if ( empty( $settings['enable_scheduled_dual_watchdog'] ) ) {
+		return [
+			'executed' => false,
+			'reason'   => 'disabled',
+		];
+	}
+
+	load_mcp_dependencies();
+
+	$lock_token = Security\Atomic_Lock::acquire( '_wp_seo_mcp_lock_daily_watchdog', 60, 0 );
+	if ( null === $lock_token ) {
+		return [
+			'executed' => false,
+			'reason'   => 'lock_busy',
+		];
+	}
+
+	try {
+		$runtime            = boot_mcp_runtime();
+		$guard              = $runtime['guard'];
+		$logger             = $runtime['logger'];
+		$gsc_store          = new Integrations\GSC_Store();
+		$snapshots          = new Integrations\Snapshot_Store();
+		$webhook_dispatcher = new Integrations\Webhook_Dispatcher();
+
+		$perf_tool = new Tools\Tool_Performance_Health( $guard, null, null, $snapshots, $logger, $gsc_store, $webhook_dispatcher );
+		$perf_tool->handle(
+			[
+				'action'          => 'full_summary',
+				'record_snapshot' => true,
+			]
+		);
+
+		$correlator = new Performance\Perf_Watchdog_Correlator( $logger, $snapshots, $gsc_store, $webhook_dispatcher );
+		$watchdog   = $correlator->run_dual_watchdog( [ 'dispatch_webhook' => true ] );
+
+		return [
+			'executed' => true,
+			'watchdog' => $watchdog,
+		];
+	} finally {
+		Security\Atomic_Lock::release( '_wp_seo_mcp_lock_daily_watchdog', $lock_token );
+	}
+}
+
+/**
  * هوک غیرفعال‌سازی: پاکسازی تمام کرون‌های زمان‌بندی‌شده افزونه (تک‌سایته یا روی تمام زیرسایت‌ها).
  */
 function deactivate_plugin( bool $network_wide = false ): void {
 	$clear_hooks = static function (): void {
 		if ( function_exists( 'wp_clear_scheduled_hook' ) ) {
 			wp_clear_scheduled_hook( WP_SEO_MCP_RETENTION_CRON_HOOK );
+			wp_clear_scheduled_hook( WP_SEO_MCP_WATCHDOG_CRON_HOOK );
 			wp_clear_scheduled_hook( 'wp_seo_mcp_process_webhook_outbox' );
 		}
 	};
@@ -588,6 +663,7 @@ function load_mcp_dependencies(): void {
 	require_once WP_SEO_MCP_DIR . 'includes/performance/class-perf-builder-auditor.php';
 	require_once WP_SEO_MCP_DIR . 'includes/performance/class-perf-watchdog-correlator.php';
 	require_once WP_SEO_MCP_DIR . 'includes/performance/class-cloudflare-byok-client.php';
+	require_once WP_SEO_MCP_DIR . 'includes/mutations/class-media-mutation-handler.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-audit-posts.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-links.php';
 	require_once WP_SEO_MCP_DIR . 'includes/tools/class-tool-update-meta.php';
@@ -1029,8 +1105,9 @@ function bootstrap(): void {
 		}
 	);
 
-	// ثبت کرون روزانه هرس خودکار داده‌های قدیمی (فقط هنگام اجرا یا ادمین، صفر سربار فرانت‌اند).
+	// ثبت کرون روزانه هرس خودکار داده‌های قدیمی و پایش دوگانه (فقط هنگام اجرا یا ادمین، صفر سربار فرانت‌اند).
 	add_action( WP_SEO_MCP_RETENTION_CRON_HOOK, __NAMESPACE__ . '\\run_daily_retention' );
+	add_action( WP_SEO_MCP_WATCHDOG_CRON_HOOK, __NAMESPACE__ . '\\run_scheduled_dual_watchdog' );
 
 	if ( is_admin() ) {
 		schedule_retention_cron();

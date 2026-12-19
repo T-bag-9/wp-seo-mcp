@@ -122,6 +122,7 @@ require_once __DIR__ . '/test-v530-wave3a-perf-mutations-and-jobs.php';
 require_once __DIR__ . '/test-v530-wave3b-lcp-assets-and-media.php';
 require_once __DIR__ . '/test-v540-wave4a-builder-perf.php';
 require_once __DIR__ . '/test-v540-wave4b-watchdog-crux-cf.php';
+require_once __DIR__ . '/test-v550-stabilization-and-admin-sync.php';
 require_once __DIR__ . '/test-license-manager.php';
 
 $suites = [
@@ -209,6 +210,7 @@ $suites = [
 	'v5.3.0 Wave 3B LCP/Media'   => 'run_v530_wave3b_lcp_assets_and_media_tests',
 	'v5.4.0 Wave 4A Builder'     => 'run_v540_wave4a_builder_perf_tests',
 	'v5.4.0 Wave 4B Watchdog/CF' => 'run_v540_wave4b_watchdog_crux_cf_tests',
+	'v5.5.0 Stabiliz./Admin'     => 'run_v550_stabilization_and_admin_sync_tests',
 	'License Manager'           => 'run_license_manager_tests',
 ];
 

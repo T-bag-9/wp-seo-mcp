@@ -33,7 +33,7 @@ if ( file_exists( $output_zip ) ) {
 }
 
 $excluded_top_dirs = [ 'tests', 'bin', 'docs', '.skill-docs', '.git', '.github', 'node_modules', 'vendor' ];
-$excluded_files    = [ '.gitignore', '.gitattributes', '.DS_Store', 'Thumbs.db' ];
+$excluded_files    = [ '.gitignore', '.gitattributes', '.DS_Store', 'Thumbs.db', 'repomix-output.xml' ];
 
 $iterator = new RecursiveIteratorIterator(
 	new RecursiveDirectoryIterator( $plugin_dir, FilesystemIterator::SKIP_DOTS ),
@@ -57,7 +57,7 @@ foreach ( $iterator as $file ) {
 
 	if ( in_array( basename( $rel_unix ), $excluded_files, true )
 		|| 0 === strpos( basename( $rel_unix ), '.git' )
-		|| 'zip' === strtolower( pathinfo( $rel_unix, PATHINFO_EXTENSION ) )
+		|| in_array( strtolower( pathinfo( $rel_unix, PATHINFO_EXTENSION ) ), [ 'zip', 'log' ], true )
 	) {
 		continue;
 	}

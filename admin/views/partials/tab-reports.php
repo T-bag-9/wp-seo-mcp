@@ -27,6 +27,10 @@ $report_cards = [
 		'title' => 'گزارش سلامت لینک‌سازی داخلی (Internal Links)',
 		'desc'  => 'لیست صفحات یتیم (Orphan Pages)، تعداد لینک‌های داخلی و وضعیت انکرتکست‌های سایت.',
 	],
+	'seo_performance_executive' => [
+		'title' => 'گزارش ترکیبی سئو و عملکرد (SEO + Performance Executive)',
+		'desc'  => 'گزارش مدیریتی White-Label شامل وضعیت سئو، سلامت سرور/دیتابیس، کش، CWV و تغییرات اخیر.',
+	],
 ];
 ?>
 <div class="card" style="margin-top: 16px;">

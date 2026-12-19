@@ -74,9 +74,9 @@ function run_v540_wave4b_watchdog_crux_cf_tests(): void {
 	// =========================================================================
 	// 1. Version 5.4.0, readme.txt & uninstall.php Sync
 	// =========================================================================
-	test_assert_same( '5.4.0', WP_SEO_MCP_VERSION, 'W4B.1: WP_SEO_MCP_VERSION is 5.4.0' );
+	test_assert_true( version_compare( WP_SEO_MCP_VERSION, '5.4.0', '>=' ), 'W4B.1: WP_SEO_MCP_VERSION is >= 5.4.0' );
 	$readme = (string) file_get_contents( WP_SEO_MCP_DIR . 'readme.txt' );
-	test_assert_true( false !== strpos( $readme, 'Stable tag: 5.4.0' ), 'W4B.2: readme.txt Stable tag is 5.4.0' );
+	test_assert_true( (bool) preg_match( '/Stable tag:\s*5\.\d+\.\d+/', $readme ), 'W4B.2: readme.txt Stable tag is 5.x' );
 	$uninstall = (string) file_get_contents( WP_SEO_MCP_DIR . 'uninstall.php' );
 	test_assert_true( false !== strpos( $uninstall, 'wp_seo_mcp_byok_cloudflare' ), 'W4B.3: uninstall.php deletes wp_seo_mcp_byok_cloudflare' );
 

@@ -710,6 +710,53 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 		}
 
 		public function get_col( string $query ): array {
+			if ( preg_match( "/SELECT option_name FROM wp_options WHERE option_name LIKE '([^']+)' AND CAST\(option_value AS UNSIGNED\) > 0 AND CAST\(option_value AS UNSIGNED\) < (\d+) LIMIT (\d+)/i", $query, $m ) ) {
+				$now   = (int) $m[2];
+				$limit = max( 1, (int) $m[3] );
+				$res   = [];
+				foreach ( ( $GLOBALS['wp_test_options'] ?? [] ) as $k => $v ) {
+					if ( count( $res ) >= $limit ) {
+						break;
+					}
+					if ( 0 === strpos( (string) $k, '_transient_timeout_' ) && is_numeric( $v ) && (int) $v > 0 && (int) $v < $now ) {
+						$res[] = (string) $k;
+					}
+				}
+				return $res;
+			}
+			if ( preg_match( "/SELECT ID FROM wp_posts WHERE post_type = 'revision' LIMIT (\d+)/i", $query, $m ) ) {
+				$limit = max( 1, (int) $m[1] );
+				$res   = [];
+				foreach ( ( $GLOBALS['wp_test_posts'] ?? [] ) as $pid => $p ) {
+					if ( count( $res ) >= $limit ) {
+						break;
+					}
+					if ( $p instanceof WP_Post && 'revision' === $p->post_type ) {
+						$res[] = (int) $pid;
+					}
+				}
+				return $res;
+			}
+			if ( preg_match( "/SELECT pm\.meta_id FROM wp_postmeta pm LEFT JOIN wp_posts p ON p\.ID = pm\.post_id WHERE p\.ID IS NULL LIMIT (\d+)/i", $query, $m ) ) {
+				$limit = max( 1, (int) $m[1] );
+				$res   = [];
+				$idx   = 1;
+				$map   = [];
+				foreach ( ( $GLOBALS['wp_test_post_meta'] ?? [] ) as $pid => $meta ) {
+					if ( ! isset( $GLOBALS['wp_test_posts'][ (int) $pid ] ) && is_array( $meta ) ) {
+						foreach ( array_keys( $meta ) as $mk ) {
+							if ( count( $res ) >= $limit ) {
+								break 2;
+							}
+							$mid         = 900000 + $idx++;
+							$res[]       = $mid;
+							$map[ $mid ] = [ (int) $pid, (string) $mk ];
+						}
+					}
+				}
+				$GLOBALS['wp_test_orphan_meta_map'] = $map;
+				return $res;
+			}
 			if ( preg_match( "/SELECT meta_key FROM wp_postmeta WHERE post_id = (\d+) AND meta_key LIKE '([^']+)'/i", $query, $m ) ) {
 				$pid    = (int) $m[1];
 				$prefix = rtrim( str_replace( '\\_', '_', stripslashes( $m[2] ) ), '%' );
@@ -1193,6 +1240,56 @@ if ( ! class_exists( 'Mock_WPDB' ) ) {
 
 		public function query( string $query ) {
 			$this->queries_log[] = $query;
+			if ( preg_match( "/DELETE FROM wp_options WHERE option_name IN \(([^)]+)\)/i", $query, $m ) ) {
+				$del = 0;
+				if ( preg_match_all( "/'([^']*)'/", $m[1], $nm ) ) {
+					foreach ( $nm[1] as $raw_name ) {
+						$opt_name = stripslashes( $raw_name );
+						if ( array_key_exists( $opt_name, $GLOBALS['wp_test_options'] ?? [] ) ) {
+							unset( $GLOBALS['wp_test_options'][ $opt_name ] );
+							$del++;
+						}
+					}
+				}
+				return $del;
+			}
+			if ( preg_match( "/DELETE FROM wp_postmeta WHERE meta_id IN \(([^)]+)\)/i", $query, $m ) ) {
+				$ids = array_map( 'intval', explode( ',', $m[1] ) );
+				$map = $GLOBALS['wp_test_orphan_meta_map'] ?? [];
+				$del = 0;
+				foreach ( $ids as $mid ) {
+					if ( isset( $map[ $mid ] ) ) {
+						[ $pid, $mk ] = $map[ $mid ];
+						if ( isset( $GLOBALS['wp_test_post_meta'][ $pid ][ $mk ] ) ) {
+							unset( $GLOBALS['wp_test_post_meta'][ $pid ][ $mk ] );
+							$del++;
+						}
+					}
+				}
+				return $del;
+			}
+			if ( preg_match( "/DELETE FROM wp_posts WHERE ID IN \(([^)]+)\)/i", $query, $m ) ) {
+				$ids = array_map( 'intval', explode( ',', $m[1] ) );
+				$del = 0;
+				foreach ( $ids as $pid ) {
+					if ( isset( $GLOBALS['wp_test_posts'][ $pid ] ) ) {
+						unset( $GLOBALS['wp_test_posts'][ $pid ] );
+						$del++;
+					}
+				}
+				return $del;
+			}
+			if ( preg_match( "/DELETE FROM wp_postmeta WHERE post_id IN \(([^)]+)\)/i", $query, $m ) ) {
+				$ids = array_map( 'intval', explode( ',', $m[1] ) );
+				$del = 0;
+				foreach ( $ids as $pid ) {
+					if ( isset( $GLOBALS['wp_test_post_meta'][ $pid ] ) ) {
+						unset( $GLOBALS['wp_test_post_meta'][ $pid ] );
+						$del++;
+					}
+				}
+				return $del;
+			}
 			if ( preg_match( "/DELETE FROM wp_options WHERE option_name LIKE '([^']+)' AND CAST\(option_value AS UNSIGNED\) > 0 AND CAST\(option_value AS UNSIGNED\) < (\d+) LIMIT (\d+)/i", $query, $m ) ) {
 				$now   = (int) $m[2];
 				$limit = max( 1, (int) $m[3] );

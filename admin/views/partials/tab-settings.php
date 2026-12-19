@@ -63,6 +63,10 @@ $goal_cards = [
 		'title' => 'فقط بررسی و عیب‌یابی',
 		'desc'  => 'سبک‌ترین حالت ممکن؛ فقط ابزارهای تحلیل و گزارش‌گیری بدون ابزارهای نوشتن.',
 	],
+	'performance'      => [
+		'title' => 'هوش عملکرد و سرعت (Performance)',
+		'desc'  => 'ممیزی سرور/PHP/دیتابیس، کش، LCP/CLS، المنتور/وودمارت و مدیریت امن بهینه‌سازی‌ها.',
+	],
 ];
 
 $crawler_cards = [
@@ -289,6 +293,30 @@ $lic_domains = isset( $lic_state['domains'] ) && is_array( $lic_state['domains']
 
 	<?php if ( $is_dev ) : ?>
 		<div class="card" style="margin-top: 16px;">
+			<h2>ماژول هوش عملکرد و پایش (Opt-In Performance &amp; Telemetry) <span class="wsmcp-dev-badge">توسعه‌دهنده</span></h2>
+			<p class="description" style="margin-bottom: 10px;">تمام قابلیت‌های عملکردی به‌صورت پیش‌فرض خاموش هستند و هنگام غیرفعال بودن، سربار فرانت‌اند صفر است.</p>
+			<table class="form-table">
+				<tr>
+					<th scope="row">قابلیت‌های اختیاری (Opt-In)</th>
+					<td>
+						<label style="display: block; margin-bottom: 8px;">
+							<input type="checkbox" name="enable_performance_module" value="1" <?php checked( ! empty( $settings['enable_performance_module'] ) ); ?> />
+							فعال‌سازی ماژول هوش عملکرد (<code>enable_performance_module</code> — هوک‌های بهینه‌سازی امن و کش‌بـریج)
+						</label>
+						<label style="display: block; margin-bottom: 8px;">
+							<input type="checkbox" name="enable_zero_result_search_telemetry" value="1" <?php checked( ! empty( $settings['enable_zero_result_search_telemetry'] ) ); ?> />
+							ثبت جست‌وجوهای بدون نتیجه داخلی (<code>enable_zero_result_search_telemetry</code> — بدون PII و با محدودیت نرخ)
+						</label>
+						<label style="display: block;">
+							<input type="checkbox" name="enable_scheduled_dual_watchdog" value="1" <?php checked( ! empty( $settings['enable_scheduled_dual_watchdog'] ) ); ?> />
+							اجرای روزانه خودکار پایش دوگانه (<code>enable_scheduled_dual_watchdog</code> — ثبت اسنپ‌شات و هشدار وب‌هوک)
+						</label>
+					</td>
+				</tr>
+			</table>
+		</div>
+
+		<div class="card" style="margin-top: 16px;">
 			<h2>تنظیمات پیشرفته، امنیت، فیلتر ابزارها و AEO <span class="wsmcp-dev-badge">توسعه‌دهنده</span></h2>
 			<table class="form-table">
 				<tr>
@@ -425,6 +453,101 @@ $lic_domains = isset( $lic_state['domains'] ) && is_array( $lic_state['domains']
 			<?php submit_button( 'ذخیره سیاست خزنده‌های AI', 'secondary', 'submit', false ); ?>
 		</p>
 	</form>
+</div>
+
+<?php
+$wsmcp_perf_tweaks = class_exists( \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::class )
+	? \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::get_tweaks()
+	: [];
+$wsmcp_kill_active  = ! empty( $wsmcp_perf_tweaks['kill_switch'] );
+$wsmcp_const_safe   = defined( 'WP_SEO_MCP_SAFE_MODE' ) && WP_SEO_MCP_SAFE_MODE;
+$wsmcp_psi_status   = class_exists( \WP_SEO_MCP\Tools\Tool_CWV::class )
+	? \WP_SEO_MCP\Tools\Tool_CWV::get_api_key_status()
+	: [ 'configured' => false ];
+$wsmcp_cf_status    = class_exists( \WP_SEO_MCP\Performance\Cloudflare_BYOK_Client::class )
+	? \WP_SEO_MCP\Performance\Cloudflare_BYOK_Client::get_status()
+	: [ 'configured' => false, 'enabled' => false, 'zone_id_masked' => '' ];
+?>
+<div class="card" style="margin-top: 18px;">
+	<h2>کلید اضطراری عملکرد (Emergency Performance Kill-Switch)</h2>
+	<p>
+		وضعیت فعلی:
+		<?php if ( $wsmcp_const_safe || $wsmcp_kill_active ) : ?>
+			<strong style="color: #b32d2e;">حالت امن فعال (تغییرات زمان اجرا متوقف است)</strong>
+		<?php else : ?>
+			<strong style="color: #008a20;">عادی (غیرفعال)</strong>
+		<?php endif; ?>
+	</p>
+	<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+		<?php wp_nonce_field( 'wp_seo_mcp_toggle_perf_kill_switch' ); ?>
+		<input type="hidden" name="action" value="wp_seo_mcp_toggle_perf_kill_switch" />
+		<?php if ( $wsmcp_kill_active ) : ?>
+			<input type="hidden" name="kill_switch_action" value="deactivate" />
+			<button type="submit" class="button button-secondary">غیرفعال‌سازی Kill-Switch و بازگشت به حالت عادی</button>
+		<?php else : ?>
+			<input type="hidden" name="kill_switch_action" value="activate" />
+			<button type="submit" class="button button-secondary">فعال‌سازی فوری Kill-Switch (توقف همه هوک‌های عملکرد)</button>
+		<?php endif; ?>
+	</form>
+</div>
+
+<div class="card" style="margin-top: 18px;">
+	<h2>کلیدهای BYOK عملکرد و کش (PSI / CrUX و Cloudflare)</h2>
+	<p class="description">تمام کلیدها با <code>Secret_Vault</code> رمزنگاری می‌شوند و هرگز در خروجی صفحه نمایش داده نمی‌شوند.</p>
+
+	<div class="wsmcp-subbox" style="margin-top: 12px;">
+		<h3 style="margin-top: 0;">Google PageSpeed Insights / CrUX API Key</h3>
+		<p>
+			وضعیت:
+			<?php if ( ! empty( $wsmcp_psi_status['configured'] ) ) : ?>
+				<strong style="color: #008a20;">پیکربندی‌شده</strong>
+			<?php else : ?>
+				<span style="color: #646970;">پیکربندی‌نشده</span>
+			<?php endif; ?>
+		</p>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+			<?php wp_nonce_field( 'wp_seo_mcp_save_psi_key' ); ?>
+			<input type="hidden" name="action" value="wp_seo_mcp_save_psi_key" />
+			<input type="password" name="psi_api_key" value="" class="regular-text code" dir="ltr" placeholder="AIza..." autocomplete="off" required />
+			<button type="submit" class="button button-primary">ذخیره کلید PSI/CrUX</button>
+		</form>
+		<?php if ( ! empty( $wsmcp_psi_status['configured'] ) ) : ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top: 8px;">
+				<?php wp_nonce_field( 'wp_seo_mcp_delete_psi_key' ); ?>
+				<input type="hidden" name="action" value="wp_seo_mcp_delete_psi_key" />
+				<button type="submit" class="button button-small button-link-delete" onclick="return confirm('کلید PSI/CrUX حذف شود؟');">حذف کلید PSI/CrUX</button>
+			</form>
+		<?php endif; ?>
+	</div>
+
+	<div class="wsmcp-subbox" style="margin-top: 12px;">
+		<h3 style="margin-top: 0;">Cloudflare Edge Cache BYOK</h3>
+		<p>
+			وضعیت:
+			<?php if ( ! empty( $wsmcp_cf_status['configured'] ) ) : ?>
+				<strong style="color: #008a20;">متصل</strong>
+				<?php if ( ! empty( $wsmcp_cf_status['zone_id_masked'] ) ) : ?>
+					(Zone: <code dir="ltr"><?php echo esc_html( (string) $wsmcp_cf_status['zone_id_masked'] ); ?></code>)
+				<?php endif; ?>
+			<?php else : ?>
+				<span style="color: #646970;">پیکربندی‌نشده</span>
+			<?php endif; ?>
+		</p>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+			<?php wp_nonce_field( 'wp_seo_mcp_save_cloudflare' ); ?>
+			<input type="hidden" name="action" value="wp_seo_mcp_save_cloudflare" />
+			<input type="password" name="cf_api_token" value="" class="regular-text code" dir="ltr" placeholder="Cloudflare API Token" autocomplete="off" required />
+			<input type="text" name="cf_zone_id" value="" class="regular-text code" dir="ltr" placeholder="Zone ID (32-char hex)" autocomplete="off" required />
+			<button type="submit" class="button button-primary">ذخیره اعتبارنامه Cloudflare</button>
+		</form>
+		<?php if ( ! empty( $wsmcp_cf_status['configured'] ) ) : ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top: 8px;">
+				<?php wp_nonce_field( 'wp_seo_mcp_delete_cloudflare' ); ?>
+				<input type="hidden" name="action" value="wp_seo_mcp_delete_cloudflare" />
+				<button type="submit" class="button button-small button-link-delete" onclick="return confirm('اعتبارنامه Cloudflare حذف شود؟');">حذف اعتبارنامه Cloudflare</button>
+			</form>
+		<?php endif; ?>
+	</div>
 </div>
 
 <?php if ( $is_dev ) : ?>

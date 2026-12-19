@@ -41,6 +41,7 @@ $wp_seo_mcp_cleanup_site = static function (): void {
 	if ( function_exists( 'wp_clear_scheduled_hook' ) ) {
 		wp_clear_scheduled_hook( 'wp_seo_mcp_process_webhook_outbox' );
 		wp_clear_scheduled_hook( 'wp_seo_mcp_daily_retention' );
+		wp_clear_scheduled_hook( 'wp_seo_mcp_daily_watchdog' );
 	}
 
 	// ۲. حذف جدول لاگ، صف تایید، ایندکس محتوا و عملیات گروهی.

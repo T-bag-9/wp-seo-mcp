@@ -4,7 +4,7 @@ Tags: seo, mcp, ai, rank-math, yoast, elementor, gutenberg, woocommerce
 Requires at least: 6.0
 Tested up to: 6.9
 Requires PHP: 8.1
-Stable tag: 5.4.0
+Stable tag: 5.5.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -28,6 +28,9 @@ Key capabilities:
 * WordPress Multisite: Supported via per-site activation only (Network Activation is intentionally blocked to enforce per-site credential, OAuth, GSC, and database table isolation)
 
 == Changelog ==
+
+= 5.5.0 =
+* Stabilization, Rollback Hardening, Full Admin UX & MCP Resources Sync: Fixed P0 Settings save overwrite (`enable_performance_module`, `enable_zero_result_search_telemetry`, `enable_scheduled_dual_watchdog` now preserved/saved via `array_merge`), fixed real-MySQL `ERROR 1064` in `bulk_db_cleanup` (`orphaned_postmeta` two-step `SELECT meta_id` + `DELETE ... WHERE meta_id IN`), added paired `_transient_<name>` deletion for `expired_transients` and meta-safe `post_revisions` cleanup, fixed `Perf_Watchdog_Correlator::detect_environment_drift()` fingerprint persistence + added opt-in daily `wp_seo_mcp_daily_watchdog` WP-Cron, added `Media_Mutation_Handler` for path-safe `media:resize` rollback, batched Cloudflare URL purges in `Perf_Cache_Bridge::flush_debounced_purges()`, wired v5.1–v5.5 Admin UI controls (Kill-Switch, Safe Mode banner, PSI/CrUX & Cloudflare BYOK, `performance` profile card, `seo_performance_executive` report card, overview snapshot card, structured diff tables), and synced `wp-seo://seo/config`, `wp-seo://site/health-snapshot`, and `performance_optimization_workflow` playbook/prompt. Tool count stays locked at 31 core / 35 total; DB stays at 2.4.0.
 
 = 5.4.0 =
 * Deep Builder Performance, Direct CrUX, Watchdog Correlator, Cloudflare BYOK & Dual Executive Reports (Waves 4A–4B): Added `Perf_Builder_Auditor` (`builder_perf_deep`, `elementor_css_bloat`, `woodmart_audit`, diagnostics-only `heavy_embeds`, and CWV-correlated `template_matrix` in `audit_elementor_page_weight`), direct `get_crux_field_data` in `audit_core_web_vitals` (origin fallback + `Snapshot_Store`), `Perf_Watchdog_Correlator` (`correlate_changes` timeline + `dual_watchdog` with `perf.regression_detected` webhook), optional `Secret_Vault`-encrypted `Cloudflare_BYOK_Client` (`cloudflare_status` / `cloudflare_purge` + `Perf_Cache_Bridge` integration), and white-label `seo_performance_executive` report in `generate_seo_report`.

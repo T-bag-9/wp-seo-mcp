@@ -66,7 +66,7 @@ class Audit_Logger {
 				new Schema_Site_Mutation_Handler(),
 				new Link_Redirect_Mutation_Handler( $this->redirect_adapter, $this->adapter, $this->auth ),
 				new WooCommerce_Mutation_Handler( $this->adapter ),
-				new Performance_Mutation_Handler(),
+				new Performance_Mutation_Handler(), new \WP_SEO_MCP\Mutations\Media_Mutation_Handler(),
 			]
 		);
 	}

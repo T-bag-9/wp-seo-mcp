@@ -163,7 +163,7 @@ class Perf_Server_Auditor {
 		// 1. Autoloaded wp_options summary & top N offenders.
 		$autoload_summary_row = $wpdb->get_row(
 			"SELECT COUNT(*) AS total_count, COALESCE(SUM(LENGTH(option_value)), 0) AS total_bytes FROM {$wpdb->options} WHERE autoload IN ('yes','on','auto','auto-on')",
-			ARRAY_A
+			defined( 'ARRAY_A' ) ? ARRAY_A : 'ARRAY_A'
 		);
 		$autoload_count = (int) ( $autoload_summary_row['total_count'] ?? 0 );
 		$autoload_bytes = (int) ( $autoload_summary_row['total_bytes'] ?? 0 );
@@ -181,7 +181,7 @@ class Perf_Server_Auditor {
 				"SELECT option_name, LENGTH(option_value) AS size_bytes, autoload FROM {$wpdb->options} WHERE autoload IN ('yes','on','auto','auto-on') ORDER BY size_bytes DESC LIMIT %d",
 				$top_limit
 			),
-			ARRAY_A
+			defined( 'ARRAY_A' ) ? ARRAY_A : 'ARRAY_A'
 		);
 
 		$top_autoloaded = [];
@@ -284,7 +284,7 @@ class Perf_Server_Auditor {
 		}
 		$table_rows       = $wpdb->get_results(
 			'SELECT table_name, data_length, index_length, (data_length + index_length) AS total_bytes, table_rows FROM information_schema.TABLES WHERE table_schema = DATABASE() ORDER BY total_bytes DESC LIMIT 15',
-			ARRAY_A
+			defined( 'ARRAY_A' ) ? ARRAY_A : 'ARRAY_A'
 		);
 		$query_err = $has_last_err ? (string) $wpdb->last_error : '';
 		if ( is_array( $table_rows ) && ! empty( $table_rows ) && '' === $query_err ) {
@@ -413,7 +413,7 @@ class Perf_Server_Auditor {
 		if ( $as_present ) {
 			$status_rows = $wpdb->get_results(
 				"SELECT status, COUNT(*) AS cnt FROM {$as_table} GROUP BY status",
-				ARRAY_A
+				defined( 'ARRAY_A' ) ? ARRAY_A : 'ARRAY_A'
 			);
 			foreach ( is_array( $status_rows ) ? $status_rows : [] as $srow ) {
 				$st  = (string) ( $srow['status'] ?? '' );

@@ -1,6 +1,6 @@
 # WP SEO MCP - Directory Tree
 
-> Auto-generated on 2026-12-18 19:28:28 UTC. Do not edit manually.
+> Auto-generated on 2026-12-18 20:16:03 UTC. Do not edit manually.
 
 ```text
 wp-seo-mcp/
@@ -89,6 +89,7 @@ wp-seo-mcp/
 |   |   +-- class-elementor-mutation-handler.php
 |   |   +-- class-gutenberg-mutation-handler.php
 |   |   +-- class-link-redirect-mutation-handler.php
+|   |   +-- class-media-mutation-handler.php
 |   |   +-- class-meta-mutation-handler.php
 |   |   +-- class-mutation-bus.php
 |   |   +-- class-performance-mutation-handler.php

@@ -155,7 +155,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 								} elseif ( 'classic_html:batch' === $fk ) {
 									echo Admin_Preview_Renderer::render_classic_html_batch_diff( (string) ( $row['old_value'] ?? '' ), (string) ( $row['new_value'] ?? '' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 								} else {
-									echo Admin_Preview_Renderer::render_diff( $old_fmt, $new_fmt ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+									echo Admin_Preview_Renderer::render_diff( $old_fmt, $new_fmt, (string) ( $log['field_key'] ?? '' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 								}
 								?>
 							</details>
@@ -301,7 +301,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 								} elseif ( 'classic_html:batch' === $fk ) {
 									echo Admin_Preview_Renderer::render_classic_html_batch_diff( (string) ( $row['old_value'] ?? '' ), (string) ( $row['new_value'] ?? '' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 								} else {
-									echo Admin_Preview_Renderer::render_diff( $old_fmt, $new_fmt ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+									echo Admin_Preview_Renderer::render_diff( $old_fmt, $new_fmt, (string) ( $log['field_key'] ?? '' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 								}
 								?>
 							</details>

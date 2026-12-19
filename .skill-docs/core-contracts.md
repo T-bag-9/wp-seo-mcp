@@ -1,6 +1,6 @@
 # WP SEO MCP - Core Contracts, Interfaces & Bootstrap
 
-> Auto-generated on 2026-12-18 19:28:28 UTC (7 files).
+> Auto-generated on 2026-12-18 20:16:03 UTC (7 files).
 
 ## `includes/adapters/interface-redirect-adapter.php` [FULL CONTRACT]
 
@@ -791,6 +791,10 @@ function render_multisite_policy_notice(): void;
 function activate_plugin(bool $network_wide = false): void;
 /** زمان‌بندی کرون روزانه سبک برای هرس خودکار داده‌های قدیمی. */
 function schedule_retention_cron(): void;
+/** زمان‌بندی یا لغو کرون روزانه پایش دوگانه (Watchdog). */
+function schedule_watchdog_cron(?bool $enabled = null): void;
+/** اجرای روزانه پایش دوگانه (SEO + Performance) تحت Atomic_Lock و بدون بارگذاری غیرضروری در �... */
+function run_scheduled_dual_watchdog(): array;
 /** هوک غیرفعال‌سازی: پاکسازی تمام کرون‌های زمان‌بندی‌شده افزونه (تک‌سایته ... */
 function deactivate_plugin(bool $network_wide = false): void;
 /** اجرای روزانه هرس خودکار لاگ‌ها، GSC، توکن‌های منقضی OAuth، بازدید ربات‌های AI ... */

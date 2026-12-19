@@ -88,12 +88,115 @@ CSS;
 	}
 
 	/**
+	 * Render clean, XSS-safe structured HTML diff tables for v5.1-v5.5 field keys.
+	 *
+	 * @param mixed $before
+	 * @param mixed $after
+	 */
+	private static function maybe_render_structured_diff( $before, $after, string $field_key ): ?string {
+		if ( '' === $field_key ) {
+			return null;
+		}
+
+		$before_arr = is_array( $before ) ? $before : ( is_string( $before ) ? json_decode( $before, true ) : null );
+		$after_arr  = is_array( $after ) ? $after : ( is_string( $after ) ? json_decode( $after, true ) : null );
+
+		// 1. Performance tweaks / kill-switch diff table (only changed keys).
+		if ( in_array( $field_key, [ 'perf:tweak', 'perf:kill_switch' ], true ) && is_array( $after_arr ) ) {
+			$before_arr = is_array( $before_arr ) ? $before_arr : [];
+			$keys       = array_unique( array_merge( array_keys( $before_arr ), array_keys( $after_arr ) ) );
+			$rows_html  = '';
+			foreach ( $keys as $k ) {
+				$bv = $before_arr[ $k ] ?? null;
+				$av = $after_arr[ $k ] ?? null;
+				if ( $bv === $av ) {
+					continue;
+				}
+				$fmt = static function ( $val ): string {
+					if ( is_bool( $val ) ) {
+						return $val ? 'ON' : 'OFF';
+					}
+					if ( is_array( $val ) ) {
+						return (string) wp_json_encode( $val, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+					}
+					return null === $val ? '—' : (string) $val;
+				};
+				$rows_html .= '<tr>'
+					. '<td><code>' . esc_html( (string) $k ) . '</code></td>'
+					. '<td><span class="wp-seo-mcp-diff-del">' . esc_html( $fmt( $bv ) ) . '</span></td>'
+					. '<td><span class="wp-seo-mcp-diff-ins">' . esc_html( $fmt( $av ) ) . '</span></td>'
+					. '</tr>';
+			}
+			if ( '' === $rows_html ) {
+				return '<div class="wp-seo-mcp-diff-box"><div class="wp-seo-mcp-diff-label">No performance setting changed</div></div>';
+			}
+			return '<table class="widefat striped wp-seo-mcp-batch-table">'
+				. '<thead><tr><th>Setting</th><th>Before</th><th>After</th></tr></thead>'
+				. '<tbody>' . $rows_html . '</tbody></table>';
+		}
+
+		// 2. Media resize summary card.
+		if ( 'media:resize' === $field_key && is_array( $after_arr ) ) {
+			$before_arr = is_array( $before_arr ) ? $before_arr : [];
+			$old_dim    = ( (int) ( $before_arr['width'] ?? 0 ) ) . ' × ' . ( (int) ( $before_arr['height'] ?? 0 ) );
+			$new_dim    = ( (int) ( $after_arr['width'] ?? 0 ) ) . ' × ' . ( (int) ( $after_arr['height'] ?? 0 ) );
+			$old_kb     = round( ( (int) ( $before_arr['filesize'] ?? 0 ) ) / 1024, 1 ) . ' KB';
+			$new_kb     = round( ( (int) ( $after_arr['filesize'] ?? 0 ) ) / 1024, 1 ) . ' KB';
+			$has_backup = ! empty( $after_arr['backup_path'] ) ? 'Available (.mcp-orig)' : 'None';
+
+			return '<table class="widefat striped wp-seo-mcp-batch-table">'
+				. '<thead><tr><th>Metric</th><th>Before</th><th>After</th></tr></thead>'
+				. '<tbody>'
+				. '<tr><td>Dimensions</td><td>' . esc_html( $old_dim ) . '</td><td>' . esc_html( $new_dim ) . '</td></tr>'
+				. '<tr><td>File Size</td><td>' . esc_html( $old_kb ) . '</td><td>' . esc_html( $new_kb ) . '</td></tr>'
+				. '<tr><td>Rollback Backup</td><td colspan="2">' . esc_html( $has_backup ) . '</td></tr>'
+				. '</tbody></table>';
+		}
+
+		// 3. Internal link rewrite table (repairs[]).
+		if ( 'internal_link:rewrite' === $field_key && is_array( $after_arr ) ) {
+			$repairs = isset( $after_arr['repairs'] ) && is_array( $after_arr['repairs'] ) ? $after_arr['repairs'] : [];
+			if ( ! empty( $repairs ) ) {
+				$rows_html = '';
+				foreach ( $repairs as $rep ) {
+					if ( ! is_array( $rep ) ) {
+						continue;
+					}
+					$surface = (string) ( $rep['surface'] ?? $rep['source'] ?? 'post_content' );
+					$widget  = (string) ( $rep['widget_id'] ?? '—' );
+					$old_url = (string) ( $rep['old_href'] ?? $rep['old_url'] ?? $rep['from'] ?? '' );
+					$new_url = (string) ( $rep['new_href'] ?? $rep['new_url'] ?? $rep['to'] ?? '' );
+					$rows_html .= '<tr>'
+						. '<td>' . esc_html( $surface ) . '</td>'
+						. '<td><code>' . esc_html( '' !== $widget ? $widget : '—' ) . '</code></td>'
+						. '<td><span class="wp-seo-mcp-diff-del">' . esc_html( $old_url ) . '</span></td>'
+						. '<td><span class="wp-seo-mcp-diff-ins">' . esc_html( $new_url ) . '</span></td>'
+						. '</tr>';
+				}
+				if ( '' !== $rows_html ) {
+					return '<table class="widefat striped wp-seo-mcp-batch-table">'
+						. '<thead><tr><th>Surface</th><th>Widget ID</th><th>Old URL</th><th>New URL</th></tr></thead>'
+						. '<tbody>' . $rows_html . '</tbody></table>';
+				}
+			}
+		}
+
+		return null;
+	}
+
+	/**
 	 * رندر پیش‌نمایش Diff قبل و بعد (امن در برابر XSS؛ پشتیبانی از رشته و آرایه/JSON).
 	 *
-	 * @param mixed $before مقدار قبلی.
-	 * @param mixed $after  مقدار جدید.
+	 * @param mixed  $before    مقدار قبلی.
+	 * @param mixed  $after     مقدار جدید.
+	 * @param string $field_key کلید فیلد اختیاری برای رندر ساختاریافته (مثل perf:tweak, media:resize, internal_link:rewrite).
 	 */
-	public static function render_diff( $before, $after ): string {
+	public static function render_diff( $before, $after, string $field_key = '' ): string {
+		$structured = self::maybe_render_structured_diff( $before, $after, $field_key );
+		if ( null !== $structured ) {
+			return $structured;
+		}
+
 		$batch_table = self::maybe_render_widget_batch_diff( $before, $after );
 		if ( null !== $batch_table ) {
 			return $batch_table;

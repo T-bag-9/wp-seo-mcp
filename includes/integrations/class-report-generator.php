@@ -478,6 +478,14 @@ class Report_Generator {
 			}
 		}
 
+		$perf_latest = null;
+		if ( class_exists( Snapshot_Store::class ) ) {
+			$perf_latest = ( new Snapshot_Store() )->get_latest( Snapshot_Store::TYPE_PERF_HEALTH, 'site_perf_summary' );
+		}
+		$perf_payload = is_array( $perf_latest['payload'] ?? null ) ? $perf_latest['payload'] : [];
+		$perf_safe    = class_exists( \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::class )
+			&& \WP_SEO_MCP\Performance\Perf_Runtime_Tweaks::is_safe_mode_active();
+
 		$core_payload = [
 			'schema_version' => '1.0',
 			'advisory_only'  => true,
@@ -492,6 +500,14 @@ class Report_Generator {
 			'health_grade'     => Content_Quality_Analyzer::score_to_grade( $score ),
 			'grade_disclaimer' => Content_Quality_Analyzer::SCORE_DISCLAIMER,
 			'lookback_days'    => $days,
+			'performance'      => [
+				'module_enabled'          => ! empty( $settings['enable_performance_module'] ),
+				'safe_mode_active'        => $perf_safe,
+				'latest_perf_snapshot_at' => is_array( $perf_latest ) ? (string) ( $perf_latest['captured_at'] ?? '' ) : '',
+				'autoload_status'         => (string) ( $perf_payload['database_bloat']['autoload']['status'] ?? '' ),
+				'autoload_kb'             => isset( $perf_payload['database_bloat']['autoload']['total_kb'] ) ? (float) $perf_payload['database_bloat']['autoload']['total_kb'] : null,
+				'last_ttfb_ms'            => isset( $perf_payload['ttfb_probe']['ttfb_ms'] ) ? (float) $perf_payload['ttfb_probe']['ttfb_ms'] : null,
+			],
 			'fleet_bridge'   => [
 				'supported_connectors' => [ 'agency_hub', 'mainwp' ],
 				'hooks'                => [

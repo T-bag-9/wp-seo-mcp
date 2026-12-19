@@ -1,6 +1,6 @@
 # WP SEO MCP - MCP Protocol, OAuth & Security Layer
 
-> Auto-generated on 2026-12-18 19:28:28 UTC (13 files).
+> Auto-generated on 2026-12-18 20:16:03 UTC (13 files).
 
 ## `includes/mcp/class-abilities-bridge.php` [SKELETON]
 

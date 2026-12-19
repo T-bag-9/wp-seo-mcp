@@ -1,6 +1,6 @@
 # WP SEO MCP - Additional Files
 
-> Auto-generated on 2026-12-18 19:28:28 UTC (7 files).
+> Auto-generated on 2026-12-18 20:16:03 UTC (7 files).
 
 ## `includes/performance/class-cloudflare-byok-client.php` [SKELETON]
 

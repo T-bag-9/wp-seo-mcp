@@ -1,6 +1,6 @@
 # WP SEO MCP - SEO/Redirect Adapters & Mutation Handlers
 
-> Auto-generated on 2026-12-18 19:28:28 UTC (20 files).
+> Auto-generated on 2026-12-18 20:16:03 UTC (21 files).
 
 ## `includes/adapters/class-aioseo-adapter.php` [SKELETON]
 
@@ -314,6 +314,23 @@ class Link_Redirect_Mutation_Handler implements Mutation_Handler_Interface {
     public function apply(int $post_id, string $field_key, string $old_value, string $new_value);
     public function rollback(int $post_id, string $field_key, string $old_value, string $new_value, bool $force = false);
     /** Read-after-write verification for internal_link:rewrite mutations. */
+    public function verify_written_state(int $post_id, string $field_key, string $expected_new_value): array;
+}
+```
+
+---
+
+## `includes/mutations/class-media-mutation-handler.php` [SKELETON]
+
+```php
+namespace WP_SEO_MCP\Mutations;
+/** Mutation_Bus handler for media:resize rollback and read-after-write verification. */
+class Media_Mutation_Handler implements Mutation_Handler_Interface {
+    public function supports(string $field_key): bool;
+    public function required_capability(int $post_id, string $field_key): array;
+    public function compute_snapshot_hash(int $post_id, string $field_key, string $new_value_raw = ''): string;
+    public function apply(int $post_id, string $field_key, string $old_value, string $new_value);
+    public function rollback(int $post_id, string $field_key, string $old_value, string $new_value, bool $force = false);
     public function verify_written_state(int $post_id, string $field_key, string $expected_new_value): array;
 }
 ```

@@ -71,6 +71,12 @@ $notices_map = [
 	'serper_deleted'       => 'کلید API سرویس Serper.dev حذف شد.',
 	'dataforseo_saved'     => 'اعتبارنامه DataForSEO به‌صورت رمزنگاری‌شده ذخیره شد.',
 	'dataforseo_deleted'   => 'اعتبارنامه DataForSEO حذف شد.',
+	'perf_kill_switch_on'  => 'کلید اضطراری (Kill-Switch) عملکرد فعال شد؛ تمامی بهینه‌سازی‌های زمان اجرا متوقف شدند.',
+	'perf_kill_switch_off' => 'کلید اضطراری (Kill-Switch) عملکرد غیرفعال شد.',
+	'psi_key_saved'        => 'کلید API سرویس PageSpeed Insights / CrUX به‌صورت رمزنگاری‌شده ذخیره شد.',
+	'psi_key_deleted'      => 'کلید API سرویس PageSpeed Insights / CrUX حذف شد.',
+	'cloudflare_saved'     => 'اعتبارنامه Cloudflare Edge Cache BYOK به‌صورت رمزنگاری‌شده ذخیره شد.',
+	'cloudflare_deleted'   => 'اعتبارنامه Cloudflare Edge Cache BYOK حذف شد.',
 ];
 
 $scope_labels = [

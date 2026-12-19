@@ -375,7 +375,11 @@ class Perf_Watchdog_Correlator {
 			return [ 'drifted' => false, 'changes' => [] ];
 		}
 
-		$snap_plugins = is_array( $latest['payload']['active_plugins'] ?? null ) ? $latest['payload']['active_plugins'] : null;
+		$payload      = $latest['payload'];
+		$env_fp       = is_array( $payload['environment_fingerprint'] ?? null ) ? $payload['environment_fingerprint'] : [];
+		$snap_plugins = is_array( $payload['active_plugins'] ?? null )
+			? $payload['active_plugins']
+			: ( is_array( $env_fp['active_plugins'] ?? null ) ? $env_fp['active_plugins'] : null );
 		$cur_plugins  = get_option( 'active_plugins', [] );
 		$changes      = [];
 
@@ -388,6 +392,24 @@ class Perf_Watchdog_Correlator {
 			if ( ! empty( $removed ) ) {
 				$changes['plugins_deactivated'] = $removed;
 			}
+		}
+
+		$snap_stylesheet = (string) ( $payload['stylesheet'] ?? $env_fp['stylesheet'] ?? '' );
+		$cur_stylesheet  = (string) get_option( 'stylesheet', '' );
+		if ( '' !== $snap_stylesheet && '' !== $cur_stylesheet && $snap_stylesheet !== $cur_stylesheet ) {
+			$changes['theme_changed'] = [
+				'from' => $snap_stylesheet,
+				'to'   => $cur_stylesheet,
+			];
+		}
+
+		$snap_wp = (string) ( $payload['wp_version'] ?? $env_fp['wp_version'] ?? '' );
+		$cur_wp  = isset( $GLOBALS['wp_version'] ) ? (string) $GLOBALS['wp_version'] : '';
+		if ( '' !== $snap_wp && '' !== $cur_wp && $snap_wp !== $cur_wp ) {
+			$changes['wp_version_changed'] = [
+				'from' => $snap_wp,
+				'to'   => $cur_wp,
+			];
 		}
 
 		return [

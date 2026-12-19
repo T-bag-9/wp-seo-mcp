@@ -72,7 +72,7 @@ function run_mission10_multisite_policy_tests(): void {
 	\WP_SEO_MCP\deactivate_plugin( true );
 	test_assert_same( [ 1, 2, 3 ], $GLOBALS['wp_test_switched_blogs'], 'M10.15: deactivate_plugin(true) iterates all Multisite blogs [1, 2, 3]' );
 	test_assert_same( 1, $GLOBALS['wp_test_current_blog_id'], 'M10.16: deactivate_plugin(true) restores current blog ID cleanly' );
-	test_assert_same( 6, count( $GLOBALS['wp_test_cleared_cron_hooks'] ), 'M10.17: deactivate_plugin(true) clears both cron hooks across all 3 blogs (6 calls)' );
+	test_assert_same( 9, count( $GLOBALS['wp_test_cleared_cron_hooks'] ), 'M10.17: deactivate_plugin(true) clears all 3 cron hooks across all 3 blogs (9 calls)' );
 
 	// Run uninstall.php in Multisite mode via isolated execution.
 	if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
